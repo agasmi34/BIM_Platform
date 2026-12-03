@@ -1,9 +1,12 @@
 #pragma once
 
+#include "bim/model/door.hpp"
 #include "bim/model/element_id.hpp"
 #include "bim/model/level.hpp"
+#include "bim/model/opening_face_reference.hpp"
 #include "bim/model/straight_wall.hpp"
 #include "bim/model/wall_face_reference.hpp"
+#include "bim/model/window.hpp"
 
 #include <cstdint>
 
@@ -41,6 +44,20 @@ enum class ValidationCode : std::uint8_t {
 
     // WallFaceReference.
     InvalidWallFaceRole,
+
+    // Hosted elements (P1-VS2-T001). Appended after the existing codes, so no
+    // existing code changes its meaning or its numeric value. Door and Window
+    // reuse InvalidElementId, NonFiniteHeight and NonPositiveHeight.
+    InvalidHostWallReference,  // a hosted element's host_wall_id is the all-zero value
+    ElementIdEqualsHostWallId, // a hosted element's id equals its host_wall_id
+    NonFiniteHostCoordinate,   // center_u is NaN or infinite
+    NonFiniteWidth,
+    NonPositiveWidth,
+    NonFiniteSillHeight,
+    NonPositiveSillHeight,
+
+    // OpeningFaceReference.
+    InvalidOpeningFaceRole,
 };
 
 struct ValidationResult {
@@ -75,5 +92,24 @@ struct ValidationResult {
 // Checks, in order: wall_id valid (InvalidElementId); role is one of the six
 // named roles (InvalidWallFaceRole).
 [[nodiscard]] ValidationResult ValidateWallFaceReference(const WallFaceReference& reference) noexcept;
+
+// Checks, in order: id valid (InvalidElementId); host_wall_id valid
+// (InvalidHostWallReference); id != host_wall_id (ElementIdEqualsHostWallId);
+// center_u finite (NonFiniteHostCoordinate); width finite (NonFiniteWidth) and
+// > 0 (NonPositiveWidth); height finite (NonFiniteHeight) and > 0
+// (NonPositiveHeight). Negative, zero and positive finite center_u are all
+// valid. There is no host lookup, no fit test and no hidden epsilon.
+[[nodiscard]] ValidationResult ValidateDoor(const Door& door) noexcept;
+
+// Checks the same eight rules as ValidateDoor, in the same order, and then:
+// sill_height finite (NonFiniteSillHeight) and > 0 (NonPositiveSillHeight).
+[[nodiscard]] ValidationResult ValidateWindow(const Window& window) noexcept;
+
+// Checks, in order: opening_id valid (InvalidElementId); role is one of the four
+// named roles (InvalidOpeningFaceRole). The owner element's kind is not
+// inspected: a Door + Sill reference is structurally valid here and is rejected
+// only by later runtime resolution.
+[[nodiscard]] ValidationResult
+ValidateOpeningFaceReference(const OpeningFaceReference& reference) noexcept;
 
 } // namespace bim::model

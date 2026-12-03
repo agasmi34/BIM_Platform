@@ -239,6 +239,15 @@
 #        document / commands / query / persistence / viewport / kernel / Qt /
 #        bgfx vocabulary (Architecture Gate BIM-AG-P1-T006) - see this file's own
 #        P1-T006 ADDITION NOTE below.
+#   R28 - (P1-VS2-T001) HOSTED_MODEL_DOMAIN_BOUNDARY: the hosted-element
+#        model-domain surface under <root>/model/** (door, window and
+#        opening_face_reference files, any *hosted_element* file, and the shared
+#        validation header and source) includes only standard-library and
+#        bim/model/ headers, and names no document, dependency_graph, commands,
+#        query, transactions, persistence, geometry_occt, viewport, desktop, Qt,
+#        bgfx, SQLite, ODA or IfcOpenShell vocabulary and no P0-T008 spike or
+#        kernel node identity (Architecture Gate BIM-AG-P1-VS2-T001) - see this
+#        file's own P1-VS2-T001 ADDITION NOTE below.
 #
 # ==============================================================================
 # P0-T004 PHASE F ADDITION NOTE - R12/SQLITE_PERSISTENCE_ONLY,
@@ -700,6 +709,30 @@
 # Scope. R25 and R26 read only <root>/desktop/**; R27 reads only
 # <root>/model/**; every other module is out of scope.
 # ==============================================================================
+# P1-VS2-T001 ADDITION NOTE - R28/HOSTED_MODEL_DOMAIN_BOUNDARY
+#
+# Added for P1-VS2-T001 Hosted Elements Domain Model (Architecture Gate
+# BIM-AG-P1-VS2-T001). R1-R27 are untouched: their semantics, token sets and
+# scopes are unchanged (R1 still reads every model public header, comments
+# included, and R7 is unchanged), and the ALL mode simply also runs R28. R28 has
+# one real-tree positive test and one controlled negative fixture test
+# (tests/architecture/CMakeLists.txt).
+#
+# R28 keeps the hosted-element value types and their structural validation pure
+# model vocabulary. The files scanned, all under <root>/model/**, are
+# *door.*, *window.*, *opening_face_reference.*, *hosted_element.* and the shared
+# *validation.* header and source. Comments are stripped first
+# (bim_strip_cpp_comments); then (1) every #include must be a standard-library
+# header or start with bim/model/; (2) a plain, case-insensitive substring scan
+# rejects the P0-T008 spike headers, the document, dependency_graph, commands,
+# query, transactions, persistence, geometry_occt, OpenCASCADE, viewport,
+# desktop, Qt, bgfx, Direct3D / Windows, SQLite, ODA and IfcOpenShell
+# vocabulary; (3) a case-sensitive exact-identifier scan rejects FeatureOwnerId,
+# FaceRole, PersistentFaceReference, FeatureFrame, NodeId and Document (whole
+# identifiers only, so OpeningFaceRole and WallFaceRole are not FaceRole).
+#
+# Scope. R28 reads only <root>/model/**; every other module is out of scope.
+# ==============================================================================
 # ==============================================================================
 # On the first pass through the selected rule(s), every violation found is
 # collected; if any exist, this script calls message(FATAL_ERROR ...), which
@@ -745,6 +778,7 @@ set(_bim_valid_rules
     "DESKTOP_VS1_COMMAND_BOUNDARY"
     "DESKTOP_VS1_DEPENDENCY_BOUNDARY"
     "PRODUCTION_WALL_FACE_RESOLUTION_BOUNDARY"
+    "HOSTED_MODEL_DOMAIN_BOUNDARY"
 )
 list(FIND _bim_valid_rules "${BIM_ARCH_CHECK_RULE}" _bim_rule_idx)
 if(_bim_rule_idx EQUAL -1)
@@ -2427,6 +2461,59 @@ if(BIM_ARCH_CHECK_RULE STREQUAL "ALL" OR BIM_ARCH_CHECK_RULE STREQUAL "PRODUCTIO
     bim_scan_files_for_include_allow_list("${_wall_face_resolver_files}" "${_r27_include_prefixes}" "R27-wall-face-resolution-include-allow-list")
     bim_scan_files_for_tokens_ignoring_comments("${_wall_face_resolver_files}" "${_r27_tokens}" "R27-wall-face-resolution-boundary")
     bim_scan_files_for_exact_identifiers_ignoring_comments("${_wall_face_resolver_files}" "${_r27_identifiers}" "R27-wall-face-resolution-p0t008-identity")
+endif()
+
+# ------------------------------------------------------------------------------
+# R28 - the hosted-element model domain stays pure model vocabulary
+# (HOSTED_MODEL_DOMAIN_BOUNDARY, P1-VS2-T001). Under <root>/model/**, the files
+# *door.*, *window.*, *opening_face_reference.*, *hosted_element.* and
+# *validation.*: (1) include only standard-library or bim/model/ headers;
+# (2) name no P0-T008 spike header, and no document, dependency_graph, commands,
+# query, transactions, persistence, geometry_occt, OpenCASCADE, viewport,
+# desktop, Qt, bgfx, Direct3D / Windows, SQLite, ODA or IfcOpenShell vocabulary;
+# (3) use none of the identifiers FeatureOwnerId, FaceRole,
+# PersistentFaceReference, FeatureFrame, NodeId and Document. Selectable alone
+# via BIM_ARCH_CHECK_RULE=HOSTED_MODEL_DOMAIN_BOUNDARY.
+# ------------------------------------------------------------------------------
+if(BIM_ARCH_CHECK_RULE STREQUAL "ALL" OR BIM_ARCH_CHECK_RULE STREQUAL "HOSTED_MODEL_DOMAIN_BOUNDARY")
+    set(_r28_files "")
+    foreach(_r28_stem door window opening_face_reference hosted_element validation)
+        foreach(_r28_ext h hpp hh hxx cpp cc)
+            file(GLOB_RECURSE _r28_found "${BIM_ARCH_CHECK_ROOT}/model/*${_r28_stem}.${_r28_ext}")
+            list(APPEND _r28_files ${_r28_found})
+        endforeach()
+    endforeach()
+    list(REMOVE_DUPLICATES _r28_files)
+    set(_r28_include_prefixes "bim/model/")
+    set(_r28_tokens
+        # P0-T008 spike headers / entry points
+        "bim/model/persistent_face_reference" "bim/model/face_reference_resolver"
+        "ResolveFaceReference"
+        # first-party layers the hosted model domain must not know
+        "bim/document/" "bim::document" "bim_document"
+        "bim/commands/" "bim::commands" "bim_commands"
+        "bim/query/" "bim::query" "bim_query"
+        "bim/transactions/" "bim::transactions" "bim_transactions"
+        "bim/persistence/" "bim::persistence" "bim_persistence"
+        "bim/viewport" "bim::viewport" "bim_viewport" "viewport_bgfx"
+        "bim/desktop/" "bim::desktop" "bim_desktop"
+        "dependency_graph" "geometry_occt"
+        # kernel and third-party vocabulary
+        "opencascade" "BRepMesh" "TopoDS" "gp_Pnt" "Standard_"
+        "<Qt" "Qt::" "QObject" "QString"
+        "bgfx" "d3d" "dxgi" "windows.h" "HWND"
+        "sqlite"
+        "OdDb" "OdGe" "OdGi" "OdRx" "OdString" "OdError" "OdAnsiString"
+        "odInitialize" "odUninitialize" "TD_Db" "TD_Ge" "TD_Gi" "TD_Root"
+        "IfcOpenShell" "IfcParse" "IfcUtil" "Ifc4::" "<ifcparse/" "<ifcgeom/"
+    )
+    set(_r28_identifiers
+        "FeatureOwnerId" "FaceRole" "PersistentFaceReference" "FeatureFrame"
+        "NodeId" "Document"
+    )
+    bim_scan_files_for_include_allow_list("${_r28_files}" "${_r28_include_prefixes}" "R28-hosted-model-include-allow-list")
+    bim_scan_files_for_tokens_ignoring_comments("${_r28_files}" "${_r28_tokens}" "R28-hosted-model-domain-boundary")
+    bim_scan_files_for_exact_identifiers_ignoring_comments("${_r28_files}" "${_r28_identifiers}" "R28-hosted-model-p0t008-and-document-identity")
 endif()
 
 # ------------------------------------------------------------------------------

@@ -329,3 +329,21 @@ target_link_libraries(unit_p1_t006_wall_face_reference_resolver
 target_compile_features(unit_p1_t006_wall_face_reference_resolver PRIVATE cxx_std_20)
 bim_apply_warnings(unit_p1_t006_wall_face_reference_resolver)
 add_test(NAME unit_p1_t006_wall_face_reference_resolver COMMAND unit_p1_t006_wall_face_reference_resolver)
+
+# --- P1-VS2-T001 Hosted Elements Domain Model (Architecture Gate
+# BIM-AG-P1-VS2-T001 section 14; Implementation Brief BIM-IB-P1-VS2-T001
+# section 14). Links ONLY bim::model and Catch2: Door / Window /
+# OpeningFaceReference validation is structural, so this target deliberately
+# never links bim::document, bim::dependency_graph, bim::persistence or
+# bim::geometry_occt. This is exactly one new CTest registration.
+add_executable(unit_p1_vs2_t001_hosted_elements_domain
+    unit_p1_vs2_t001_hosted_elements_domain.cpp
+)
+target_link_libraries(unit_p1_vs2_t001_hosted_elements_domain
+    PRIVATE
+        bim::model
+        Catch2::Catch2WithMain
+)
+target_compile_features(unit_p1_vs2_t001_hosted_elements_domain PRIVATE cxx_std_20)
+bim_apply_warnings(unit_p1_vs2_t001_hosted_elements_domain)
+add_test(NAME unit_p1_vs2_t001_hosted_elements_domain COMMAND unit_p1_vs2_t001_hosted_elements_domain)

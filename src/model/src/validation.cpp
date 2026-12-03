@@ -3,8 +3,9 @@
 #include <cmath>
 
 // P1-T001 Core BIM Identity & Domain Model - structural validation
-// (Implementation Brief BIM-TASK-P1-T001-CLAUDE v1.0 section 13). Structural
-// checks only: no lookup, no geometry, and no epsilon anywhere.
+// (Implementation Brief BIM-TASK-P1-T001-CLAUDE v1.0 section 13), extended by
+// P1-VS2-T001 for hosted elements (Door, Window, OpeningFaceReference).
+// Structural checks only: no lookup, no geometry, and no epsilon anywhere.
 
 namespace bim::model {
 
@@ -12,6 +13,39 @@ namespace {
 
 [[nodiscard]] ValidationResult Fail(ValidationCode code) noexcept {
     return ValidationResult{code};
+}
+
+// The eight rules Door and Window share (P1-VS2-T001), in their frozen order.
+// Returns the first violated rule, or Ok.
+[[nodiscard]] ValidationResult ValidateHostedCommon(const ElementId& id,
+                                                    const ElementId& host_wall_id, double center_u,
+                                                    double width, double height) noexcept {
+    if (!IsValid(id)) {
+        return Fail(ValidationCode::InvalidElementId);
+    }
+    if (!IsValid(host_wall_id)) {
+        return Fail(ValidationCode::InvalidHostWallReference);
+    }
+    if (id == host_wall_id) {
+        return Fail(ValidationCode::ElementIdEqualsHostWallId);
+    }
+    // Any finite center_u is structurally valid: negative, zero and positive.
+    if (!std::isfinite(center_u)) {
+        return Fail(ValidationCode::NonFiniteHostCoordinate);
+    }
+    if (!std::isfinite(width)) {
+        return Fail(ValidationCode::NonFiniteWidth);
+    }
+    if (!(width > 0.0)) {
+        return Fail(ValidationCode::NonPositiveWidth);
+    }
+    if (!std::isfinite(height)) {
+        return Fail(ValidationCode::NonFiniteHeight);
+    }
+    if (!(height > 0.0)) {
+        return Fail(ValidationCode::NonPositiveHeight);
+    }
+    return ValidationResult{};
 }
 
 } // namespace
@@ -44,6 +78,22 @@ const char* ToString(ValidationCode code) noexcept {
             return "NonFiniteBaseOffset";
         case ValidationCode::InvalidWallFaceRole:
             return "InvalidWallFaceRole";
+        case ValidationCode::InvalidHostWallReference:
+            return "InvalidHostWallReference";
+        case ValidationCode::ElementIdEqualsHostWallId:
+            return "ElementIdEqualsHostWallId";
+        case ValidationCode::NonFiniteHostCoordinate:
+            return "NonFiniteHostCoordinate";
+        case ValidationCode::NonFiniteWidth:
+            return "NonFiniteWidth";
+        case ValidationCode::NonPositiveWidth:
+            return "NonPositiveWidth";
+        case ValidationCode::NonFiniteSillHeight:
+            return "NonFiniteSillHeight";
+        case ValidationCode::NonPositiveSillHeight:
+            return "NonPositiveSillHeight";
+        case ValidationCode::InvalidOpeningFaceRole:
+            return "InvalidOpeningFaceRole";
     }
     return "Unknown";
 }
@@ -109,6 +159,37 @@ ValidationResult ValidateWallFaceReference(const WallFaceReference& reference) n
     }
     if (!IsValidWallFaceRole(reference.role)) {
         return Fail(ValidationCode::InvalidWallFaceRole);
+    }
+    return ValidationResult{};
+}
+
+ValidationResult ValidateDoor(const Door& door) noexcept {
+    return ValidateHostedCommon(door.id, door.host_wall_id, door.center_u, door.width,
+                                door.height);
+}
+
+ValidationResult ValidateWindow(const Window& window) noexcept {
+    const ValidationResult common = ValidateHostedCommon(window.id, window.host_wall_id,
+                                                         window.center_u, window.width,
+                                                         window.height);
+    if (!common.ok()) {
+        return common;
+    }
+    if (!std::isfinite(window.sill_height)) {
+        return Fail(ValidationCode::NonFiniteSillHeight);
+    }
+    if (!(window.sill_height > 0.0)) {
+        return Fail(ValidationCode::NonPositiveSillHeight);
+    }
+    return ValidationResult{};
+}
+
+ValidationResult ValidateOpeningFaceReference(const OpeningFaceReference& reference) noexcept {
+    if (!IsValid(reference.opening_id)) {
+        return Fail(ValidationCode::InvalidElementId);
+    }
+    if (!IsValidOpeningFaceRole(reference.role)) {
+        return Fail(ValidationCode::InvalidOpeningFaceRole);
     }
     return ValidationResult{};
 }

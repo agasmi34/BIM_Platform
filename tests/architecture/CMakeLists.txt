@@ -608,3 +608,30 @@ add_test(
             -P ${CMAKE_SOURCE_DIR}/tools/architecture_checker.cmake
 )
 set_tests_properties(arch_p1_t006_wall_face_resolution_fixture_rejected PROPERTIES WILL_FAIL TRUE)
+
+# arch_hosted_model_domain_boundary - R28 against the real src/ tree: the
+# hosted-element model files (door, window, opening_face_reference and the shared
+# validation header and source) include only standard-library and bim/model/
+# headers and carry no document, dependency_graph, commands, query, transactions,
+# persistence, geometry_occt, viewport, desktop, Qt, bgfx, SQLite, ODA or
+# IfcOpenShell vocabulary and no P0-T008 spike or kernel node identity.
+add_test(
+    NAME arch_hosted_model_domain_boundary
+    COMMAND ${CMAKE_COMMAND}
+            -DBIM_ARCH_CHECK_ROOT=${CMAKE_SOURCE_DIR}/src
+            -DBIM_ARCH_CHECK_RULE=HOSTED_MODEL_DOMAIN_BOUNDARY
+            -P ${CMAKE_SOURCE_DIR}/tools/architecture_checker.cmake
+)
+
+# arch_p1_vs2_t001_hosted_model_boundary_fixture_rejected - R28 against
+# tests/fixtures/p1_vs2_t001_bad_hosted_model_boundary/, whose simulated hosted
+# element header includes bim/document/ and the P0-T008 spike header and uses
+# Document, NodeId and FaceRole. The checker must FAIL here.
+add_test(
+    NAME arch_p1_vs2_t001_hosted_model_boundary_fixture_rejected
+    COMMAND ${CMAKE_COMMAND}
+            -DBIM_ARCH_CHECK_ROOT=${CMAKE_SOURCE_DIR}/tests/fixtures/p1_vs2_t001_bad_hosted_model_boundary
+            -DBIM_ARCH_CHECK_RULE=HOSTED_MODEL_DOMAIN_BOUNDARY
+            -P ${CMAKE_SOURCE_DIR}/tools/architecture_checker.cmake
+)
+set_tests_properties(arch_p1_vs2_t001_hosted_model_boundary_fixture_rejected PROPERTIES WILL_FAIL TRUE)
