@@ -7,6 +7,12 @@
 // deletion is proved by its observable consequence - the surviving walls still
 // recompute when their Level changes - and identity non-reuse is left to source
 // review, as the brief requires.
+//
+// P1-VS2-T003 extends the same proof to the hosted-element commands (CreateDoor,
+// ChangeDoor, CreateWindow, ChangeWindow), the corrected wrong-kind rule of
+// ChangeStraightWallGeometry, hosted deletion, and the four hosted queries. It
+// tests the command / query boundary only; the hosted runtime's own behaviour
+// (graph, recompute, atomicity internals) is P1-VS2-T002's proof.
 
 #include "bim/commands/commands.hpp"
 #include "bim/query/query.hpp"
@@ -16,6 +22,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <type_traits>
@@ -26,11 +33,13 @@ using bim::commands::CommandResult;
 using bim::commands::CommandResultCode;
 using bim::document::Document;
 using bim::geometry_api::LinearExtrusionSpec;
+using bim::model::Door;
 using bim::model::ElementId;
 using bim::model::Level;
 using bim::model::Point2D;
 using bim::model::StraightWall;
 using bim::model::ValidationCode;
+using bim::model::Window;
 
 namespace {
 
@@ -57,6 +66,29 @@ StraightWall MakeWall(std::uint8_t id_last, std::uint8_t level_last, Point2D sta
                         .base_offset = base_offset};
 }
 
+// Hosted openings (P1-VS2-T003). Defaults sit comfortably inside the 10 x 3 wall
+// used by BuildHostedWorld: a Door occupies [center - 0.5, center + 0.5] and is
+// 2.0 high; a Window is 1.0 wide, 1.0 high and sits 1.0 above the wall base, so
+// its top is 2.0.
+Door MakeDoor(std::uint8_t id_last, std::uint8_t wall_last, double center_u, double width = 1.0,
+              double height = 2.0) {
+    return Door{.id = Id(id_last),
+                .host_wall_id = Id(wall_last),
+                .center_u = center_u,
+                .width = width,
+                .height = height};
+}
+
+Window MakeWindow(std::uint8_t id_last, std::uint8_t wall_last, double center_u, double width = 1.0,
+                  double height = 1.0, double sill_height = 1.0) {
+    return Window{.id = Id(id_last),
+                  .host_wall_id = Id(wall_last),
+                  .center_u = center_u,
+                  .width = width,
+                  .height = height,
+                  .sill_height = sill_height};
+}
+
 constexpr double kInf = std::numeric_limits<double>::infinity();
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr double kHuge = 1.0e308; // finite, but adding two of them overflows
@@ -77,6 +109,8 @@ bool SpecEqual(const LinearExtrusionSpec& a, const LinearExtrusionSpec& b) {
 struct Snapshot {
     std::vector<Level> levels;
     std::vector<StraightWall> walls;
+    std::vector<Door> doors;
+    std::vector<Window> windows;
     std::vector<std::optional<LinearExtrusionSpec>> geometry;
 };
 
@@ -84,6 +118,8 @@ Snapshot TakeSnapshot(const Document& document) {
     Snapshot snapshot;
     snapshot.levels = bim::query::ListLevels(document);
     snapshot.walls = bim::query::ListStraightWalls(document);
+    snapshot.doors = bim::query::ListDoors(document);
+    snapshot.windows = bim::query::ListWindows(document);
     for (const StraightWall& wall : snapshot.walls) {
         snapshot.geometry.push_back(document.FindWallGeometry(wall.id));
     }
@@ -91,7 +127,8 @@ Snapshot TakeSnapshot(const Document& document) {
 }
 
 bool SameSnapshot(const Snapshot& a, const Snapshot& b) {
-    if (a.levels != b.levels || a.walls != b.walls || a.geometry.size() != b.geometry.size()) {
+    if (a.levels != b.levels || a.walls != b.walls || a.doors != b.doors ||
+        a.windows != b.windows || a.geometry.size() != b.geometry.size()) {
         return false;
     }
     for (std::size_t i = 0; i < a.geometry.size(); ++i) {
@@ -121,6 +158,23 @@ void RequireOk(const CommandResult& result) {
     REQUIRE(result.validation == ValidationCode::Ok);
 }
 
+// Level 1 hosts wall 10 (0,0)-(10,0), length 10, and wall 11 (0,5)-(4,5), length
+// 4; both are 3.0 high. Ids: Levels 1-2, walls 10-11, Door 20, Window 30 are used
+// by the tests below.
+void BuildHostedWorld(Document& document) {
+    RequireOk(bim::commands::CreateLevel(document, MakeLevel(1, 0.0)));
+    RequireOk(bim::commands::CreateLevel(document, MakeLevel(2, 6.0)));
+    RequireOk(bim::commands::CreateStraightWall(document, MakeWall(10, 1, {0, 0}, {10, 0})));
+    RequireOk(bim::commands::CreateStraightWall(document, MakeWall(11, 1, {0, 5}, {4, 5})));
+}
+
+// BuildHostedWorld plus Door 20 (center 2.0) and Window 30 (center 5.0) on wall 10.
+void BuildHostedWorldWithOpenings(Document& document) {
+    BuildHostedWorld(document);
+    RequireOk(bim::commands::CreateDoor(document, MakeDoor(20, 10, 2.0)));
+    RequireOk(bim::commands::CreateWindow(document, MakeWindow(30, 10, 5.0)));
+}
+
 // --- compile-time contract ---------------------------------------------------
 
 static_assert(std::is_trivially_copyable_v<CommandResult>,
@@ -136,6 +190,23 @@ static_assert(noexcept(bim::commands::ChangeStraightWallGeometry(
     std::declval<const Point2D&>(), 0.0, 0.0, 0.0)));
 static_assert(noexcept(bim::commands::DeleteElement(std::declval<Document&>(),
                                                     std::declval<const ElementId&>())));
+static_assert(noexcept(bim::commands::CreateDoor(std::declval<Document&>(),
+                                                 std::declval<const Door&>())));
+static_assert(noexcept(bim::commands::ChangeDoor(std::declval<Document&>(),
+                                                 std::declval<const ElementId&>(), 0.0, 0.0, 0.0)));
+static_assert(noexcept(bim::commands::CreateWindow(std::declval<Document&>(),
+                                                   std::declval<const Window&>())));
+static_assert(noexcept(bim::commands::ChangeWindow(std::declval<Document&>(),
+                                                   std::declval<const ElementId&>(), 0.0, 0.0, 0.0,
+                                                   0.0)));
+static_assert(noexcept(bim::query::FindDoor(std::declval<const Document&>(),
+                                            std::declval<const ElementId&>())));
+static_assert(noexcept(bim::query::FindWindow(std::declval<const Document&>(),
+                                              std::declval<const ElementId&>())));
+static_assert(std::is_same_v<decltype(bim::query::ListDoors(std::declval<const Document&>())),
+                             std::vector<Door>>);
+static_assert(std::is_same_v<decltype(bim::query::ListWindows(std::declval<const Document&>())),
+                             std::vector<Window>>);
 static_assert(noexcept(bim::query::FindLevel(std::declval<const Document&>(),
                                              std::declval<const ElementId&>())));
 static_assert(noexcept(bim::query::FindStraightWall(std::declval<const Document&>(),
@@ -610,10 +681,12 @@ TEST_CASE("Query: Levels are enumerated in ElementId ascending order", "[unit][q
     ElementId mid = Id(2);
     mid.bytes[7] = 0x01;
     const std::vector<Level> expected = {
-        Level{.id = Id(1), .elevation = 10.0},    Level{.id = Id(2), .elevation = 20.0},
+        Level{.id = Id(1), .elevation = 10.0},
+        Level{.id = Id(2), .elevation = 20.0},
         Level{.id = low_last, .elevation = 30.0}, // byte 15 = 0xFF, still below any byte-7
                                                   // difference
-        Level{.id = mid, .elevation = 40.0},      Level{.id = high_first, .elevation = 50.0},
+        Level{.id = mid, .elevation = 40.0},
+        Level{.id = high_first, .elevation = 50.0},
     };
     // Sanity: the expectation above really is ascending.
     REQUIRE(std::is_sorted(expected.begin(), expected.end(),
@@ -726,4 +799,672 @@ TEST_CASE("Query: results are committed-state copies, never live views", "[unit]
     RequireOk(bim::commands::DeleteElement(document, Id(10)));
     CHECK_FALSE(bim::query::FindStraightWall(document, Id(10)).has_value());
     CHECK(wall_copy->id == Id(10));
+}
+
+// =============================================================================
+// P1-VS2-T003 - hosted commands and queries
+// =============================================================================
+
+// --- result contract ---------------------------------------------------------
+
+TEST_CASE("Commands: result codes keep their numeric values and the hosted codes are appended",
+          "[unit][commands][p1-vs2-t003]") {
+    CHECK(static_cast<int>(CommandResultCode::Ok) == 0);
+    CHECK(static_cast<int>(CommandResultCode::InvalidElement) == 1);
+    CHECK(static_cast<int>(CommandResultCode::DuplicateElementId) == 2);
+    CHECK(static_cast<int>(CommandResultCode::LevelNotFound) == 3);
+    CHECK(static_cast<int>(CommandResultCode::ElementNotFound) == 4);
+    CHECK(static_cast<int>(CommandResultCode::ElementKindMismatch) == 5);
+    CHECK(static_cast<int>(CommandResultCode::ElementHasDependents) == 6);
+    CHECK(static_cast<int>(CommandResultCode::RuntimeCapacityExhausted) == 7);
+    CHECK(static_cast<int>(CommandResultCode::DerivedGeometryInvalid) == 8);
+    CHECK(static_cast<int>(CommandResultCode::RecomputeFailed) == 9);
+    CHECK(static_cast<int>(CommandResultCode::InternalFailure) == 10);
+    CHECK(static_cast<int>(CommandResultCode::HostedOpeningOutOfBounds) == 11);
+    CHECK(static_cast<int>(CommandResultCode::HostedOpeningConflict) == 12);
+}
+
+// --- CreateDoor --------------------------------------------------------------
+
+TEST_CASE("Commands: CreateDoor adds a caller-identified Door hosted by a wall",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorld(document);
+    const auto wall_geometry = Geometry(document, Id(10));
+
+    const Door door = MakeDoor(20, 10, 2.0);
+    const CommandResult result = bim::commands::CreateDoor(document, door);
+    CHECK(result.ok());
+    CHECK(result.code == CommandResultCode::Ok);
+    CHECK(result.validation == ValidationCode::Ok);
+
+    // Stored under exactly the caller's id and host; the wall is not disturbed.
+    const auto stored = bim::query::FindDoor(document, door.id);
+    REQUIRE(stored.has_value());
+    CHECK(*stored == door);
+    CHECK(bim::query::ListDoors(document).size() == 1);
+    CHECK(bim::query::ListWindows(document).empty());
+    CHECK(SpecEqual(wall_geometry, Geometry(document, Id(10))));
+
+    // The same interval on another wall is not a conflict: separation is per wall.
+    RequireOk(bim::commands::CreateDoor(document, MakeDoor(21, 11, 2.0)));
+    CHECK(bim::query::ListDoors(document).size() == 2);
+}
+
+TEST_CASE("Commands: CreateDoor rejects a structurally invalid Door with its ValidationCode",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorld(document);
+    const Snapshot before = TakeSnapshot(document);
+
+    struct Case {
+        Door door;
+        ValidationCode expected;
+    };
+    Door zero_id = MakeDoor(20, 10, 2.0);
+    zero_id.id = ElementId{};
+    Door zero_host = MakeDoor(20, 10, 2.0);
+    zero_host.host_wall_id = ElementId{};
+    const std::vector<Case> cases = {
+        {zero_id, ValidationCode::InvalidElementId},
+        {zero_host, ValidationCode::InvalidHostWallReference},
+        {MakeDoor(10, 10, 2.0), ValidationCode::ElementIdEqualsHostWallId},
+        {MakeDoor(20, 10, kNaN), ValidationCode::NonFiniteHostCoordinate},
+        {MakeDoor(20, 10, 2.0, kInf), ValidationCode::NonFiniteWidth},
+        {MakeDoor(20, 10, 2.0, 0.0), ValidationCode::NonPositiveWidth},
+        {MakeDoor(20, 10, 2.0, 1.0, kNaN), ValidationCode::NonFiniteHeight},
+        {MakeDoor(20, 10, 2.0, 1.0, -1.0), ValidationCode::NonPositiveHeight},
+    };
+    for (const Case& c : cases) {
+        const CommandResult result = bim::commands::CreateDoor(document, c.door);
+        CHECK(result.code == CommandResultCode::InvalidElement);
+        CHECK(result.validation == c.expected);
+        CHECK(SameSnapshot(before, TakeSnapshot(document)));
+    }
+}
+
+TEST_CASE("Commands: CreateDoor rejects an id already used by any element kind",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document);
+    const Snapshot before = TakeSnapshot(document);
+
+    // A fresh Door whose id is a Level, a StraightWall, a Door and a Window.
+    for (const std::uint8_t used : {1, 10, 20, 30}) {
+        // Hosted on wall 11 so that only the used id, not the host, can be at fault.
+        const CommandResult result = bim::commands::CreateDoor(document, MakeDoor(used, 11, 2.0));
+        CHECK(result.code == CommandResultCode::DuplicateElementId);
+        CHECK(result.validation == ValidationCode::Ok);
+        CHECK(SameSnapshot(before, TakeSnapshot(document)));
+    }
+}
+
+TEST_CASE("Commands: CreateDoor distinguishes a missing host from a wrong-kind host",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document);
+    const Snapshot before = TakeSnapshot(document);
+
+    CHECK(bim::commands::CreateDoor(document, MakeDoor(21, 99, 8.0)).code ==
+          CommandResultCode::ElementNotFound);
+    // The host id names a Level, a Door and a Window: all the wrong kind.
+    for (const std::uint8_t other : {1, 20, 30}) {
+        CHECK(bim::commands::CreateDoor(document, MakeDoor(21, other, 8.0)).code ==
+              CommandResultCode::ElementKindMismatch);
+    }
+    CHECK(SameSnapshot(before, TakeSnapshot(document)));
+}
+
+TEST_CASE("Commands: CreateDoor translates out-of-bounds and conflict, with zero mutation",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document); // Door [1.5, 2.5], Window [4.5, 5.5] on wall 10
+    const Snapshot before = TakeSnapshot(document);
+
+    // Strict fit: touching either wall end, crossing it, or reaching the wall top.
+    CHECK(bim::commands::CreateDoor(document, MakeDoor(21, 10, 0.5)).code ==
+          CommandResultCode::HostedOpeningOutOfBounds); // lo == 0
+    CHECK(bim::commands::CreateDoor(document, MakeDoor(21, 10, 9.5)).code ==
+          CommandResultCode::HostedOpeningOutOfBounds); // hi == length
+    CHECK(bim::commands::CreateDoor(document, MakeDoor(21, 10, 8.0, 1.0, 3.0)).code ==
+          CommandResultCode::HostedOpeningOutOfBounds); // top == wall height
+    CHECK(bim::commands::CreateDoor(document, MakeDoor(21, 11, 2.0, 5.0)).code ==
+          CommandResultCode::HostedOpeningOutOfBounds); // wider than the 4.0 wall
+
+    // Strict separation: touching and overlapping, against a Door and a Window.
+    CHECK(bim::commands::CreateDoor(document, MakeDoor(21, 10, 3.0)).code ==
+          CommandResultCode::HostedOpeningConflict); // touches the Door at 2.5
+    CHECK(bim::commands::CreateDoor(document, MakeDoor(21, 10, 5.2)).code ==
+          CommandResultCode::HostedOpeningConflict); // overlaps the Window
+
+    CHECK(SameSnapshot(before, TakeSnapshot(document)));
+    CHECK_FALSE(bim::query::FindDoor(document, Id(21)).has_value());
+
+    // A strictly separated Door ([3.25, 4.25], clear of 2.5 and 4.5) is accepted.
+    RequireOk(bim::commands::CreateDoor(document, MakeDoor(21, 10, 3.75)));
+}
+
+// --- CreateWindow ------------------------------------------------------------
+
+TEST_CASE("Commands: CreateWindow adds a caller-identified Window hosted by a wall",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorld(document);
+    const auto wall_geometry = Geometry(document, Id(10));
+
+    const Window window = MakeWindow(30, 10, 5.0);
+    const CommandResult result = bim::commands::CreateWindow(document, window);
+    CHECK(result.ok());
+    CHECK(result.validation == ValidationCode::Ok);
+
+    const auto stored = bim::query::FindWindow(document, window.id);
+    REQUIRE(stored.has_value());
+    CHECK(*stored == window);
+    CHECK(bim::query::ListWindows(document).size() == 1);
+    CHECK(bim::query::ListDoors(document).empty());
+    CHECK(SpecEqual(wall_geometry, Geometry(document, Id(10))));
+
+    RequireOk(bim::commands::CreateWindow(document, MakeWindow(31, 11, 2.0)));
+    CHECK(bim::query::ListWindows(document).size() == 2);
+}
+
+TEST_CASE("Commands: CreateWindow rejects a structurally invalid Window with its ValidationCode",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorld(document);
+    const Snapshot before = TakeSnapshot(document);
+
+    struct Case {
+        Window window;
+        ValidationCode expected;
+    };
+    Window zero_id = MakeWindow(30, 10, 5.0);
+    zero_id.id = ElementId{};
+    Window zero_host = MakeWindow(30, 10, 5.0);
+    zero_host.host_wall_id = ElementId{};
+    const std::vector<Case> cases = {
+        {zero_id, ValidationCode::InvalidElementId},
+        {zero_host, ValidationCode::InvalidHostWallReference},
+        {MakeWindow(10, 10, 5.0), ValidationCode::ElementIdEqualsHostWallId},
+        {MakeWindow(30, 10, kNaN), ValidationCode::NonFiniteHostCoordinate},
+        {MakeWindow(30, 10, 5.0, kInf), ValidationCode::NonFiniteWidth},
+        {MakeWindow(30, 10, 5.0, -1.0), ValidationCode::NonPositiveWidth},
+        {MakeWindow(30, 10, 5.0, 1.0, kInf), ValidationCode::NonFiniteHeight},
+        {MakeWindow(30, 10, 5.0, 1.0, 0.0), ValidationCode::NonPositiveHeight},
+        {MakeWindow(30, 10, 5.0, 1.0, 1.0, kNaN), ValidationCode::NonFiniteSillHeight},
+        {MakeWindow(30, 10, 5.0, 1.0, 1.0, 0.0), ValidationCode::NonPositiveSillHeight},
+    };
+    for (const Case& c : cases) {
+        const CommandResult result = bim::commands::CreateWindow(document, c.window);
+        CHECK(result.code == CommandResultCode::InvalidElement);
+        CHECK(result.validation == c.expected);
+        CHECK(SameSnapshot(before, TakeSnapshot(document)));
+    }
+}
+
+TEST_CASE("Commands: CreateWindow rejects an id already used by any element kind",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document);
+    const Snapshot before = TakeSnapshot(document);
+
+    for (const std::uint8_t used : {1, 10, 20, 30}) {
+        // Hosted on wall 11 so that only the used id, not the host, can be at fault.
+        CHECK(bim::commands::CreateWindow(document, MakeWindow(used, 11, 2.0)).code ==
+              CommandResultCode::DuplicateElementId);
+        CHECK(SameSnapshot(before, TakeSnapshot(document)));
+    }
+}
+
+TEST_CASE("Commands: CreateWindow distinguishes a missing host from a wrong-kind host",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document);
+    const Snapshot before = TakeSnapshot(document);
+
+    CHECK(bim::commands::CreateWindow(document, MakeWindow(31, 99, 8.0)).code ==
+          CommandResultCode::ElementNotFound);
+    for (const std::uint8_t other : {1, 20, 30}) {
+        CHECK(bim::commands::CreateWindow(document, MakeWindow(31, other, 8.0)).code ==
+              CommandResultCode::ElementKindMismatch);
+    }
+    CHECK(SameSnapshot(before, TakeSnapshot(document)));
+}
+
+TEST_CASE("Commands: CreateWindow translates out-of-bounds and conflict, with zero mutation",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document);
+    const Snapshot before = TakeSnapshot(document);
+
+    CHECK(bim::commands::CreateWindow(document, MakeWindow(31, 10, 0.5)).code ==
+          CommandResultCode::HostedOpeningOutOfBounds);
+    CHECK(bim::commands::CreateWindow(document, MakeWindow(31, 10, 9.5)).code ==
+          CommandResultCode::HostedOpeningOutOfBounds);
+    // The vertical rule is sill_height + height < wall height (3.0).
+    CHECK(bim::commands::CreateWindow(document, MakeWindow(31, 10, 8.0, 1.0, 1.0, 2.0)).code ==
+          CommandResultCode::HostedOpeningOutOfBounds);
+    CHECK(bim::commands::CreateWindow(document, MakeWindow(31, 10, 2.2)).code ==
+          CommandResultCode::HostedOpeningConflict); // overlaps the Door
+    CHECK(bim::commands::CreateWindow(document, MakeWindow(31, 10, 6.0)).code ==
+          CommandResultCode::HostedOpeningConflict); // touches the Window at 5.5
+
+    CHECK(SameSnapshot(before, TakeSnapshot(document)));
+    CHECK_FALSE(bim::query::FindWindow(document, Id(31)).has_value());
+    RequireOk(bim::commands::CreateWindow(document, MakeWindow(31, 10, 7.0)));
+}
+
+// --- ChangeDoor --------------------------------------------------------------
+
+TEST_CASE("Commands: ChangeDoor replaces only center, width and height and keeps id and host",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document);
+    RequireOk(bim::commands::CreateDoor(document, MakeDoor(21, 11, 2.0)));
+    const Snapshot before = TakeSnapshot(document);
+
+    const CommandResult result = bim::commands::ChangeDoor(document, Id(20), 7.0, 1.5, 2.5);
+    CHECK(result.ok());
+    CHECK(result.validation == ValidationCode::Ok);
+
+    const auto changed = bim::query::FindDoor(document, Id(20));
+    REQUIRE(changed.has_value());
+    CHECK(changed->id == Id(20));
+    CHECK(changed->host_wall_id == Id(10)); // preserved: the command has no host parameter
+    CHECK(changed->center_u == 7.0);
+    CHECK(changed->width == 1.5);
+    CHECK(changed->height == 2.5);
+    CHECK(*changed ==
+          Door{.id = Id(20), .host_wall_id = Id(10), .center_u = 7.0, .width = 1.5, .height = 2.5});
+
+    // Nothing else moved: every other element and every wall's geometry is intact.
+    const Snapshot after = TakeSnapshot(document);
+    CHECK(after.levels == before.levels);
+    CHECK(after.walls == before.walls);
+    CHECK(after.windows == before.windows);
+    REQUIRE(after.doors.size() == 2);
+    CHECK(after.doors[1] == before.doors[1]); // Door 21 on wall 11
+    REQUIRE(after.geometry.size() == before.geometry.size());
+    for (std::size_t i = 0; i < after.geometry.size(); ++i) {
+        REQUIRE(after.geometry[i].has_value());
+        CHECK(SpecEqual(*before.geometry[i], *after.geometry[i]));
+    }
+
+    // A change may overlap the Door's own previous interval: it is never compared
+    // with itself. (The interval is now [6.25, 7.75]; the next one is [6.5, 8.0].)
+    RequireOk(bim::commands::ChangeDoor(document, Id(20), 7.25, 1.5, 2.5));
+}
+
+TEST_CASE("Commands: ChangeDoor distinguishes an absent id from a wrong-kind id",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document);
+    const Snapshot before = TakeSnapshot(document);
+
+    CHECK(bim::commands::ChangeDoor(document, Id(99), 7.0, 1.0, 2.0).code ==
+          CommandResultCode::ElementNotFound);
+    CHECK(bim::commands::ChangeDoor(document, ElementId{}, 7.0, 1.0, 2.0).code ==
+          CommandResultCode::ElementNotFound);
+    // A Level, a StraightWall and a Window id each exist, as another kind.
+    for (const std::uint8_t other : {1, 10, 30}) {
+        CHECK(bim::commands::ChangeDoor(document, Id(other), 7.0, 1.0, 2.0).code ==
+              CommandResultCode::ElementKindMismatch);
+    }
+    CHECK(SameSnapshot(before, TakeSnapshot(document)));
+}
+
+TEST_CASE("Commands: ChangeDoor fails closed with a translated code and zero mutation",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document); // Door [1.5, 2.5], Window [4.5, 5.5] on wall 10
+    const Snapshot before = TakeSnapshot(document);
+
+    struct Case {
+        CommandResult result;
+        CommandResultCode code;
+        ValidationCode validation;
+    };
+    const std::vector<Case> cases = {
+        {bim::commands::ChangeDoor(document, Id(20), 2.0, 0.0, 2.0),
+         CommandResultCode::InvalidElement, ValidationCode::NonPositiveWidth},
+        {bim::commands::ChangeDoor(document, Id(20), kNaN, 1.0, 2.0),
+         CommandResultCode::InvalidElement, ValidationCode::NonFiniteHostCoordinate},
+        {bim::commands::ChangeDoor(document, Id(20), 2.0, 1.0, kInf),
+         CommandResultCode::InvalidElement, ValidationCode::NonFiniteHeight},
+        {bim::commands::ChangeDoor(document, Id(20), 9.8, 1.0, 2.0),
+         CommandResultCode::HostedOpeningOutOfBounds, ValidationCode::Ok},
+        {bim::commands::ChangeDoor(document, Id(20), 2.0, 1.0, 3.0),
+         CommandResultCode::HostedOpeningOutOfBounds, ValidationCode::Ok},
+        {bim::commands::ChangeDoor(document, Id(20), 5.0, 1.0, 2.0),
+         CommandResultCode::HostedOpeningConflict, ValidationCode::Ok},
+        {bim::commands::ChangeDoor(document, Id(20), 4.0, 1.0, 2.0),
+         CommandResultCode::HostedOpeningConflict, ValidationCode::Ok}, // touches at 4.5
+    };
+    for (const Case& c : cases) {
+        CHECK(c.result.code == c.code);
+        CHECK(c.result.validation == c.validation);
+        CHECK(SameSnapshot(before, TakeSnapshot(document)));
+    }
+    CHECK(*bim::query::FindDoor(document, Id(20)) == MakeDoor(20, 10, 2.0));
+}
+
+// --- ChangeWindow ------------------------------------------------------------
+
+TEST_CASE("Commands: ChangeWindow replaces only center, width, height and sill and keeps id "
+          "and host",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document);
+    RequireOk(bim::commands::CreateWindow(document, MakeWindow(31, 11, 2.0)));
+    const Snapshot before = TakeSnapshot(document);
+
+    const CommandResult result = bim::commands::ChangeWindow(document, Id(30), 8.0, 1.5, 0.5, 1.5);
+    CHECK(result.ok());
+
+    const auto changed = bim::query::FindWindow(document, Id(30));
+    REQUIRE(changed.has_value());
+    CHECK(changed->id == Id(30));
+    CHECK(changed->host_wall_id == Id(10));
+    CHECK(*changed == Window{.id = Id(30),
+                             .host_wall_id = Id(10),
+                             .center_u = 8.0,
+                             .width = 1.5,
+                             .height = 0.5,
+                             .sill_height = 1.5});
+
+    const Snapshot after = TakeSnapshot(document);
+    CHECK(after.levels == before.levels);
+    CHECK(after.walls == before.walls);
+    CHECK(after.doors == before.doors);
+    REQUIRE(after.windows.size() == 2);
+    CHECK(after.windows[1] == before.windows[1]); // Window 31 on wall 11
+    for (std::size_t i = 0; i < after.geometry.size(); ++i) {
+        REQUIRE(after.geometry[i].has_value());
+        CHECK(SpecEqual(*before.geometry[i], *after.geometry[i]));
+    }
+
+    // Re-editing over its own previous interval is not a self-conflict.
+    RequireOk(bim::commands::ChangeWindow(document, Id(30), 8.25, 1.5, 0.5, 1.5));
+}
+
+TEST_CASE("Commands: ChangeWindow distinguishes an absent id from a wrong-kind id",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document);
+    const Snapshot before = TakeSnapshot(document);
+
+    CHECK(bim::commands::ChangeWindow(document, Id(99), 7.0, 1.0, 1.0, 1.0).code ==
+          CommandResultCode::ElementNotFound);
+    CHECK(bim::commands::ChangeWindow(document, ElementId{}, 7.0, 1.0, 1.0, 1.0).code ==
+          CommandResultCode::ElementNotFound);
+    // A Level, a StraightWall and a Door id each exist, as another kind.
+    for (const std::uint8_t other : {1, 10, 20}) {
+        CHECK(bim::commands::ChangeWindow(document, Id(other), 7.0, 1.0, 1.0, 1.0).code ==
+              CommandResultCode::ElementKindMismatch);
+    }
+    CHECK(SameSnapshot(before, TakeSnapshot(document)));
+}
+
+TEST_CASE("Commands: ChangeWindow fails closed with a translated code and zero mutation",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document);
+    const Snapshot before = TakeSnapshot(document);
+
+    struct Case {
+        CommandResult result;
+        CommandResultCode code;
+        ValidationCode validation;
+    };
+    const std::vector<Case> cases = {
+        {bim::commands::ChangeWindow(document, Id(30), 5.0, -1.0, 1.0, 1.0),
+         CommandResultCode::InvalidElement, ValidationCode::NonPositiveWidth},
+        {bim::commands::ChangeWindow(document, Id(30), 5.0, 1.0, 1.0, 0.0),
+         CommandResultCode::InvalidElement, ValidationCode::NonPositiveSillHeight},
+        {bim::commands::ChangeWindow(document, Id(30), 5.0, 1.0, 1.0, kNaN),
+         CommandResultCode::InvalidElement, ValidationCode::NonFiniteSillHeight},
+        {bim::commands::ChangeWindow(document, Id(30), 9.8, 1.0, 1.0, 1.0),
+         CommandResultCode::HostedOpeningOutOfBounds, ValidationCode::Ok},
+        {bim::commands::ChangeWindow(document, Id(30), 5.0, 1.0, 1.0, 2.0),
+         CommandResultCode::HostedOpeningOutOfBounds, ValidationCode::Ok},
+        {bim::commands::ChangeWindow(document, Id(30), 2.0, 1.0, 1.0, 1.0),
+         CommandResultCode::HostedOpeningConflict, ValidationCode::Ok},
+        {bim::commands::ChangeWindow(document, Id(30), 3.0, 1.0, 1.0, 1.0),
+         CommandResultCode::HostedOpeningConflict, ValidationCode::Ok}, // touches at 2.5
+    };
+    for (const Case& c : cases) {
+        CHECK(c.result.code == c.code);
+        CHECK(c.result.validation == c.validation);
+        CHECK(SameSnapshot(before, TakeSnapshot(document)));
+    }
+    CHECK(*bim::query::FindWindow(document, Id(30)) == MakeWindow(30, 10, 5.0));
+}
+
+// --- ChangeStraightWallGeometry and hosted children --------------------------
+
+TEST_CASE("Commands: ChangeStraightWallGeometry reports a Door or Window id as the wrong kind",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document);
+    const Snapshot before = TakeSnapshot(document);
+
+    // Door and Window ids exist, as another kind: ElementKindMismatch, not NotFound.
+    CHECK(bim::commands::ChangeStraightWallGeometry(document, Id(20), Point2D{0, 0}, Point2D{9, 0},
+                                                    0.5, 0.0, 3.0)
+              .code == CommandResultCode::ElementKindMismatch);
+    CHECK(bim::commands::ChangeStraightWallGeometry(document, Id(30), Point2D{0, 0}, Point2D{9, 0},
+                                                    0.5, 0.0, 3.0)
+              .code == CommandResultCode::ElementKindMismatch);
+    // A Level id is still the wrong kind, and a globally absent id is still absent.
+    CHECK(bim::commands::ChangeStraightWallGeometry(document, Id(1), Point2D{0, 0}, Point2D{9, 0},
+                                                    0.5, 0.0, 3.0)
+              .code == CommandResultCode::ElementKindMismatch);
+    CHECK(bim::commands::ChangeStraightWallGeometry(document, Id(99), Point2D{0, 0}, Point2D{9, 0},
+                                                    0.5, 0.0, 3.0)
+              .code == CommandResultCode::ElementNotFound);
+    CHECK(SameSnapshot(before, TakeSnapshot(document)));
+}
+
+TEST_CASE("Commands: a wall change that no longer fits its hosted openings is refused",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document); // Door [1.5, 2.5], Window [4.5, 5.5]
+    const Snapshot before = TakeSnapshot(document);
+
+    // Shortened so the Window crosses the new end; lowered so the Door reaches the top.
+    CHECK(bim::commands::ChangeStraightWallGeometry(document, Id(10), Point2D{0, 0}, Point2D{5, 0},
+                                                    0.5, 0.0, 3.0)
+              .code == CommandResultCode::HostedOpeningOutOfBounds);
+    CHECK(bim::commands::ChangeStraightWallGeometry(document, Id(10), Point2D{0, 0}, Point2D{10, 0},
+                                                    0.5, 0.0, 2.0)
+              .code == CommandResultCode::HostedOpeningOutOfBounds);
+    CHECK(SameSnapshot(before, TakeSnapshot(document)));
+
+    // A change that still fits every opening is accepted and keeps the hosting.
+    RequireOk(bim::commands::ChangeStraightWallGeometry(document, Id(10), Point2D{0, 0},
+                                                        Point2D{12, 0}, 0.5, 0.0, 3.5));
+    CHECK(bim::query::FindDoor(document, Id(20))->host_wall_id == Id(10));
+    CHECK(bim::query::FindWindow(document, Id(30))->host_wall_id == Id(10));
+}
+
+// --- DeleteElement over hosted elements --------------------------------------
+
+TEST_CASE("Commands: DeleteElement removes a Door and a Window", "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document);
+    const auto wall_geometry = Geometry(document, Id(10));
+
+    RequireOk(bim::commands::DeleteElement(document, Id(20)));
+    CHECK_FALSE(bim::query::FindDoor(document, Id(20)).has_value());
+    CHECK(bim::query::ListDoors(document).empty());
+    CHECK(bim::query::FindWindow(document, Id(30)).has_value()); // the sibling stays
+
+    RequireOk(bim::commands::DeleteElement(document, Id(30)));
+    CHECK_FALSE(bim::query::FindWindow(document, Id(30)).has_value());
+    CHECK(bim::query::ListWindows(document).empty());
+
+    // The wall and its geometry are untouched, and the ids are free again.
+    CHECK(bim::query::FindStraightWall(document, Id(10)).has_value());
+    CHECK(SpecEqual(wall_geometry, Geometry(document, Id(10))));
+    CHECK(bim::commands::DeleteElement(document, Id(20)).code ==
+          CommandResultCode::ElementNotFound);
+    RequireOk(bim::commands::CreateDoor(document, MakeDoor(20, 10, 2.0)));
+}
+
+TEST_CASE("Commands: a wall with hosted openings is refused, then deletable without cascade",
+          "[unit][commands][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document);
+    const Snapshot before = TakeSnapshot(document);
+
+    CHECK(bim::commands::DeleteElement(document, Id(10)).code ==
+          CommandResultCode::ElementHasDependents);
+    CHECK(SameSnapshot(before, TakeSnapshot(document))); // nothing cascaded
+
+    // One child gone is still not enough.
+    RequireOk(bim::commands::DeleteElement(document, Id(20)));
+    CHECK(bim::commands::DeleteElement(document, Id(10)).code ==
+          CommandResultCode::ElementHasDependents);
+    CHECK(bim::query::FindWindow(document, Id(30)).has_value());
+
+    // Once every hosted child is removed, the wall can go - and nothing else with it.
+    RequireOk(bim::commands::DeleteElement(document, Id(30)));
+    RequireOk(bim::commands::DeleteElement(document, Id(10)));
+    CHECK_FALSE(bim::query::FindStraightWall(document, Id(10)).has_value());
+    CHECK_FALSE(document.FindWallGeometry(Id(10)).has_value());
+    CHECK(bim::query::FindStraightWall(document, Id(11)).has_value());
+    CHECK(bim::query::FindLevel(document, Id(1)).has_value());
+}
+
+// --- hosted queries ----------------------------------------------------------
+
+TEST_CASE("Query: FindDoor and FindWindow return committed copies by element kind",
+          "[unit][query][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorld(document);
+    CHECK_FALSE(bim::query::FindDoor(document, Id(20)).has_value());
+    CHECK_FALSE(bim::query::FindWindow(document, Id(30)).has_value());
+    CHECK(bim::query::ListDoors(document).empty());
+    CHECK(bim::query::ListWindows(document).empty());
+
+    RequireOk(bim::commands::CreateDoor(document, MakeDoor(20, 10, 2.0)));
+    RequireOk(bim::commands::CreateWindow(document, MakeWindow(30, 10, 5.0)));
+
+    const auto door = bim::query::FindDoor(document, Id(20));
+    REQUIRE(door.has_value());
+    CHECK(*door == MakeDoor(20, 10, 2.0));
+    const auto window = bim::query::FindWindow(document, Id(30));
+    REQUIRE(window.has_value());
+    CHECK(*window == MakeWindow(30, 10, 5.0));
+
+    // Each lookup answers only for its own kind; missing and invalid ids are empty.
+    CHECK_FALSE(bim::query::FindDoor(document, Id(30)).has_value());   // a Window id
+    CHECK_FALSE(bim::query::FindWindow(document, Id(20)).has_value()); // a Door id
+    CHECK_FALSE(bim::query::FindDoor(document, Id(10)).has_value());   // a wall id
+    CHECK_FALSE(bim::query::FindWindow(document, Id(1)).has_value());  // a Level id
+    CHECK_FALSE(bim::query::FindDoor(document, Id(99)).has_value());
+    CHECK_FALSE(bim::query::FindWindow(document, Id(99)).has_value());
+    CHECK_FALSE(bim::query::FindDoor(document, ElementId{}).has_value());
+    CHECK_FALSE(bim::query::FindWindow(document, ElementId{}).has_value());
+    // The existing lookups do not answer for hosted ids either.
+    CHECK_FALSE(bim::query::FindStraightWall(document, Id(20)).has_value());
+    CHECK_FALSE(bim::query::FindLevel(document, Id(30)).has_value());
+
+    // The query layer answers exactly what the document itself answers.
+    CHECK(bim::query::FindDoor(document, Id(20)) == document.FindDoor(Id(20)));
+    CHECK(bim::query::FindWindow(document, Id(30)) == document.FindWindow(Id(30)));
+    CHECK(bim::query::ListDoors(document) == document.ListDoors());
+    CHECK(bim::query::ListWindows(document) == document.ListWindows());
+}
+
+TEST_CASE("Query: Doors and Windows are enumerated in ElementId ascending order, independent of "
+          "insertion order",
+          "[unit][query][p1-vs2-t003]") {
+    // ElementId order is lexicographic over the sixteen bytes, so an early-byte
+    // difference outranks any later one. Doors and Windows sit on one long wall at
+    // well-separated centers; insertion is neither ascending nor grouped.
+    const auto with_id = [](std::uint8_t last, std::uint8_t first_byte) {
+        ElementId id = Id(last);
+        id.bytes[0] = first_byte;
+        return id;
+    };
+    const std::vector<ElementId> ids = {Id(5), Id(0xFF), with_id(3, 0x01), with_id(1, 0xF0),
+                                        Id(200)};
+    // Centers are keyed to the sorted order, not to insertion order.
+    std::vector<ElementId> sorted = ids;
+    std::sort(sorted.begin(), sorted.end());
+    REQUIRE(std::is_sorted(sorted.begin(), sorted.end()));
+
+    const auto center_of = [&sorted](const ElementId& id) {
+        const auto it = std::find(sorted.begin(), sorted.end(), id);
+        return 3.0 * static_cast<double>(std::distance(sorted.begin(), it)) + 2.0;
+    };
+    std::vector<Door> expected_doors;
+    std::vector<Window> expected_windows;
+    for (const ElementId& id : sorted) {
+        expected_doors.push_back(Door{.id = id,
+                                      .host_wall_id = Id(10),
+                                      .center_u = center_of(id),
+                                      .width = 1.0,
+                                      .height = 2.0});
+        // Windows use the same ids offset into a disjoint id space, on the other wall.
+        ElementId window_id = id;
+        window_id.bytes[8] = 0x7F;
+        expected_windows.push_back(Window{.id = window_id,
+                                          .host_wall_id = Id(11),
+                                          .center_u = center_of(id),
+                                          .width = 1.0,
+                                          .height = 1.0,
+                                          .sill_height = 1.0});
+    }
+    std::sort(expected_windows.begin(), expected_windows.end(),
+              [](const Window& a, const Window& b) { return a.id < b.id; });
+
+    const auto build = [&](const std::vector<std::size_t>& order, Document& document) {
+        RequireOk(bim::commands::CreateLevel(document, MakeLevel(1, 0.0)));
+        RequireOk(bim::commands::CreateStraightWall(document, MakeWall(10, 1, {0, 0}, {40, 0})));
+        RequireOk(bim::commands::CreateStraightWall(document, MakeWall(11, 1, {0, 5}, {40, 5})));
+        for (const std::size_t index : order) {
+            RequireOk(bim::commands::CreateDoor(document, expected_doors[index]));
+            RequireOk(bim::commands::CreateWindow(document, expected_windows[index]));
+        }
+    };
+
+    Document shuffled;
+    build({3, 0, 4, 1, 2}, shuffled);
+    CHECK(bim::query::ListDoors(shuffled) == expected_doors);
+    CHECK(bim::query::ListWindows(shuffled) == expected_windows);
+
+    Document reversed;
+    build({4, 3, 2, 1, 0}, reversed);
+    CHECK(bim::query::ListDoors(reversed) == expected_doors);
+    CHECK(bim::query::ListWindows(reversed) == expected_windows);
+
+    // Deleting and re-adding does not reorder the enumeration.
+    RequireOk(bim::commands::DeleteElement(shuffled, expected_doors[0].id));
+    RequireOk(bim::commands::CreateDoor(shuffled, expected_doors[0]));
+    CHECK(bim::query::ListDoors(shuffled) == expected_doors);
+}
+
+TEST_CASE("Query: hosted lists are committed-state copies and ignore failed commands",
+          "[unit][query][p1-vs2-t003]") {
+    Document document;
+    BuildHostedWorldWithOpenings(document);
+
+    const std::vector<Door> doors_copy = bim::query::ListDoors(document);
+    const std::vector<Window> windows_copy = bim::query::ListWindows(document);
+    const auto door_copy = bim::query::FindDoor(document, Id(20));
+
+    // A failed command is invisible; a successful one is visible only to new queries.
+    CHECK_FALSE(bim::commands::ChangeDoor(document, Id(20), 99.0, 1.0, 2.0).ok());
+    CHECK(bim::query::ListDoors(document) == doors_copy);
+    RequireOk(bim::commands::ChangeDoor(document, Id(20), 8.0, 1.0, 2.0));
+    RequireOk(bim::commands::DeleteElement(document, Id(30)));
+
+    REQUIRE(door_copy.has_value());
+    CHECK(door_copy->center_u == 2.0);
+    CHECK(doors_copy.size() == 1);
+    CHECK(windows_copy.size() == 1);
+    CHECK(bim::query::FindDoor(document, Id(20))->center_u == 8.0);
+    CHECK(bim::query::ListWindows(document).empty());
 }

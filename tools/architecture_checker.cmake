@@ -220,10 +220,12 @@
 #   R25 - (P1-T006) DESKTOP_VS1_COMMAND_BOUNDARY: the desktop mutates the
 #        Document only through bim::commands. In real code under
 #        <root>/desktop/** none of Document::AddLevel, AddStraightWall,
-#        UpdateLevelElevation, UpdateStraightWall or DeleteElement is reached by
-#        a member call, a Document:: qualification or (for the four names unique
-#        to Document) any stand-alone use (Architecture Gate BIM-AG-P1-T006) -
-#        see this file's own P1-T006 ADDITION NOTE below.
+#        UpdateLevelElevation, UpdateStraightWall, AddDoor, AddWindow,
+#        UpdateDoor, UpdateWindow or DeleteElement is reached by a member call,
+#        a Document:: qualification or (for the eight names unique to Document)
+#        any stand-alone use (Architecture Gate BIM-AG-P1-T006; hosted names
+#        added by P1-VS2-T003) - see this file's own P1-T006 and P1-VS2-T003
+#        ADDITION NOTEs below.
 #   R26 - (P1-T006) DESKTOP_VS1_DEPENDENCY_BOUNDARY: the Qt-free workflow
 #        target bim_desktop_vs1_workflow links exactly bim::commands, bim::query,
 #        bim::document and bim::presentation, and its own files carry only the
@@ -569,12 +571,15 @@
 #     must spell the const reference out; a using-declaration for Document is
 #     itself a violation.
 #   * Mutation calls. The Document mutation operations (AddLevel,
-#     AddStraightWall, UpdateLevelElevation, UpdateStraightWall, DeleteElement),
-#     the five command names (CreateLevel, ChangeLevelElevation,
-#     CreateStraightWall, ChangeStraightWallGeometry, DeleteElement) and
-#     const_cast are rejected as exact stand-alone identifiers (case-sensitive,
-#     identifier-boundary matched), so ListLevels or FindLevel can never
-#     false-match them.
+#     AddStraightWall, UpdateLevelElevation, UpdateStraightWall, AddDoor,
+#     AddWindow, UpdateDoor, UpdateWindow, DeleteElement), the nine command names
+#     (CreateLevel, ChangeLevelElevation, CreateStraightWall,
+#     ChangeStraightWallGeometry, CreateDoor, ChangeDoor, CreateWindow,
+#     ChangeWindow, DeleteElement) and const_cast are rejected as exact
+#     stand-alone identifiers (case-sensitive, identifier-boundary matched), so
+#     ListLevels, FindLevel, FindDoor, FindWindow, ListDoors or ListWindows can
+#     never false-match them. (The four hosted Document and four hosted command
+#     names were added by P1-VS2-T003.)
 #
 # Scope. Both rules are text scans over <root>/commands/** and <root>/query/**
 # only; the P1-T002 fixture and every other module are out of scope. CMake
@@ -675,10 +680,11 @@
 #
 # R25 keeps every Document mutation behind bim::commands. After comments are
 # stripped, every header and source under <root>/desktop/** is scanned for the
-# five Document mutation entry points: as a member access (`.` or `->`), as a
+# Document mutation entry points (five from P1-T006; P1-VS2-T003 adds AddDoor,
+# AddWindow, UpdateDoor and UpdateWindow): as a member access (`.` or `->`), as a
 # `Document::` qualification, and - for AddLevel, AddStraightWall,
-# UpdateLevelElevation and UpdateStraightWall, which exist only on Document - as
-# a stand-alone identifier. bim::commands::DeleteElement is the approved delete
+# UpdateLevelElevation, UpdateStraightWall, AddDoor, AddWindow, UpdateDoor and
+# UpdateWindow, which exist only on Document - as a stand-alone identifier. bim::commands::DeleteElement is the approved delete
 # command, so the bare name DeleteElement is not rejected, only its member and
 # Document:: forms are.
 #
@@ -748,6 +754,27 @@
 # OpenFailure, PersistenceError, SaveFailure, LoadFailure, JournalError,
 # StorageFailure, or a suffix/case variant of the two exempt names) is still a
 # violation. R1-R21 and R23-R28 are untouched.
+# ==============================================================================
+# ==============================================================================
+# P1-VS2-T003 ADDITION NOTE - R20/QUERY_READ_ONLY_BOUNDARY and
+# R25/DESKTOP_VS1_COMMAND_BOUNDARY hosted mutation identifiers
+#
+# Added for P1-VS2-T003 Hosted Commands & Query (Architecture Gate
+# BIM-AG-P1-VS2-T003). No rule is added, weakened or exempted; the two existing
+# exact-identifier mutation guards simply learn the hosted mutation names.
+#
+# R20 rejects, as exact stand-alone identifiers in real code under <root>/query/**,
+# the Document mutations AddDoor, AddWindow, UpdateDoor and UpdateWindow and the
+# commands CreateDoor, ChangeDoor, CreateWindow and ChangeWindow, next to the
+# nine names it already rejected. The read-only FindDoor, FindWindow, ListDoors
+# and ListWindows are different identifiers and stay legal.
+#
+# R25 rejects AddDoor, AddWindow, UpdateDoor and UpdateWindow under
+# <root>/desktop/** in all three shapes it already used for AddLevel and its
+# siblings (member access, Document:: qualification, and - because the four
+# names exist only on Document - stand-alone use). DeleteElement keeps its
+# existing treatment, so bim::commands::DeleteElement remains the approved
+# delete command. R1-R19, R21-R24 and R26-R28 are untouched.
 # ==============================================================================
 # ==============================================================================
 # On the first pass through the selected rule(s), every violation found is
@@ -1977,6 +2004,8 @@ if(BIM_ARCH_CHECK_RULE STREQUAL "ALL" OR BIM_ARCH_CHECK_RULE STREQUAL "QUERY_REA
     set(_r20_mutation_identifiers
         "AddLevel" "AddStraightWall" "UpdateLevelElevation" "UpdateStraightWall" "DeleteElement"
         "CreateLevel" "ChangeLevelElevation" "CreateStraightWall" "ChangeStraightWallGeometry"
+        "AddDoor" "AddWindow" "UpdateDoor" "UpdateWindow"
+        "CreateDoor" "ChangeDoor" "CreateWindow" "ChangeWindow"
         "const_cast"
     )
     bim_scan_files_for_tokens_ignoring_comments("${_query_code_files}" "${_r20_coupling_tokens}" "R20-query-coupling")
@@ -2168,13 +2197,15 @@ endfunction()
 
 # ------------------------------------------------------------------------------
 # Helper (P1-T006, R25): direct Document mutation. In real code (comments
-# stripped first) none of the five Document mutation entry points -
-# AddLevel, AddStraightWall, UpdateLevelElevation, UpdateStraightWall and
-# DeleteElement - may be reached from the files given. Three shapes are
+# stripped first) none of the Document mutation entry points -
+# AddLevel, AddStraightWall, UpdateLevelElevation, UpdateStraightWall,
+# DeleteElement and (P1-VS2-T003) AddDoor, AddWindow, UpdateDoor, UpdateWindow -
+# may be reached from the files given. Three shapes are
 # reported: (1) a member call through `.` or `->`; (2) a `Document::<name>`
-# qualification (a call or a pointer-to-member); (3) the four names that are
+# qualification (a call or a pointer-to-member); (3) the eight names that are
 # unique to Document (AddLevel, AddStraightWall, UpdateLevelElevation,
-# UpdateStraightWall) as stand-alone identifiers anywhere, which also rejects a
+# UpdateStraightWall, AddDoor, AddWindow, UpdateDoor, UpdateWindow) as
+# stand-alone identifiers anywhere, which also rejects a
 # using-declaration or an unqualified call. The name DeleteElement alone is NOT
 # rejected as a stand-alone identifier, because bim::commands::DeleteElement is
 # the approved delete command; it is rejected in shapes (1) and (2) only.
@@ -2187,7 +2218,7 @@ function(bim_scan_files_for_document_mutation_calls files rule_id)
         endif()
         file(READ "${f}" _content)
         bim_strip_cpp_comments("${_content}" _code)
-        set(_names "AddLevel|AddStraightWall|UpdateLevelElevation|UpdateStraightWall|DeleteElement")
+        set(_names "AddLevel|AddStraightWall|UpdateLevelElevation|UpdateStraightWall|AddDoor|AddWindow|UpdateDoor|UpdateWindow|DeleteElement")
         string(REGEX MATCH "(\\.|->)[ \t\r\n]*(${_names})[^A-Za-z0-9_]" _member "${_code}")
         if(NOT _member STREQUAL "")
             list(APPEND BIM_VIOLATIONS "[${rule_id}] direct Document mutation through a member access (${_member}) in ${f}")
@@ -2197,7 +2228,7 @@ function(bim_scan_files_for_document_mutation_calls files rule_id)
             list(APPEND BIM_VIOLATIONS "[${rule_id}] direct Document mutation through a Document:: qualification (${_qualified}) in ${f}")
         endif()
         set(_code_padded " ${_code} ")
-        foreach(_id AddLevel AddStraightWall UpdateLevelElevation UpdateStraightWall)
+        foreach(_id AddLevel AddStraightWall UpdateLevelElevation UpdateStraightWall AddDoor AddWindow UpdateDoor UpdateWindow)
             string(REGEX MATCH "[^A-Za-z0-9_]${_id}[^A-Za-z0-9_]" _bare "${_code_padded}")
             if(NOT _bare STREQUAL "")
                 list(APPEND BIM_VIOLATIONS "[${rule_id}] Document mutation entry point '${_id}' named in ${f}")
@@ -2382,8 +2413,9 @@ endif()
 # R25 - the desktop mutates the Document only through bim::commands
 # (DESKTOP_VS1_COMMAND_BOUNDARY, P1-T006). Under <root>/desktop/** (headers and
 # sources) no real code reaches Document::AddLevel / AddStraightWall /
-# UpdateLevelElevation / UpdateStraightWall / DeleteElement. See this file's own
-# P1-T006 ADDITION NOTE. Selectable alone via
+# UpdateLevelElevation / UpdateStraightWall / AddDoor / AddWindow / UpdateDoor /
+# UpdateWindow / DeleteElement. See this file's own P1-T006 and P1-VS2-T003
+# ADDITION NOTEs. Selectable alone via
 # BIM_ARCH_CHECK_RULE=DESKTOP_VS1_COMMAND_BOUNDARY.
 # ------------------------------------------------------------------------------
 if(BIM_ARCH_CHECK_RULE STREQUAL "ALL" OR BIM_ARCH_CHECK_RULE STREQUAL "DESKTOP_VS1_COMMAND_BOUNDARY")

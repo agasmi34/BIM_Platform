@@ -1,9 +1,11 @@
 #pragma once
 
 #include "bim/document/document.hpp"
+#include "bim/model/door.hpp"
 #include "bim/model/element_id.hpp"
 #include "bim/model/level.hpp"
 #include "bim/model/straight_wall.hpp"
+#include "bim/model/window.hpp"
 
 #include <optional>
 #include <vector>
@@ -23,6 +25,11 @@
 // There is no mutation, no command, no persistence, no transaction and no
 // vendor type here; the QUERY_READ_ONLY_BOUNDARY architecture rule
 // (tools/architecture_checker.cmake) enforces that mechanically.
+//
+// P1-VS2-T003 (Hosted Commands & Query) adds the same four read shapes for the
+// hosted elements: FindDoor, FindWindow, ListDoors and ListWindows. They are
+// thin forwards to the committed Document state and inherit its ElementId
+// ascending enumeration order; they expose no runtime identity.
 
 namespace bim::query {
 
@@ -38,5 +45,17 @@ FindStraightWall(const bim::document::Document& document, const bim::model::Elem
 
 [[nodiscard]] std::vector<bim::model::StraightWall>
 ListStraightWalls(const bim::document::Document& document);
+
+[[nodiscard]] std::optional<bim::model::Door> FindDoor(const bim::document::Document& document,
+                                                       const bim::model::ElementId& id) noexcept;
+
+[[nodiscard]] std::optional<bim::model::Window>
+FindWindow(const bim::document::Document& document, const bim::model::ElementId& id) noexcept;
+
+// Committed Doors / Windows in ElementId ascending order (not noexcept, for the
+// same reason as the lists above).
+[[nodiscard]] std::vector<bim::model::Door> ListDoors(const bim::document::Document& document);
+
+[[nodiscard]] std::vector<bim::model::Window> ListWindows(const bim::document::Document& document);
 
 } // namespace bim::query

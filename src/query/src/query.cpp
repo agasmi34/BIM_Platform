@@ -26,4 +26,22 @@ std::vector<bim::model::StraightWall> ListStraightWalls(const bim::document::Doc
     return document.ListStraightWalls();
 }
 
+std::optional<bim::model::Door> FindDoor(const bim::document::Document& document,
+                                         const bim::model::ElementId& id) noexcept {
+    return document.FindDoor(id);
+}
+
+std::optional<bim::model::Window> FindWindow(const bim::document::Document& document,
+                                             const bim::model::ElementId& id) noexcept {
+    return document.FindWindow(id);
+}
+
+std::vector<bim::model::Door> ListDoors(const bim::document::Document& document) {
+    return document.ListDoors();
+}
+
+std::vector<bim::model::Window> ListWindows(const bim::document::Document& document) {
+    return document.ListWindows();
+}
+
 } // namespace bim::query
