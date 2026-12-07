@@ -1,10 +1,12 @@
 #pragma once
 
 #include "bim/geometry_api/geometry.hpp"
+#include "bim/model/door.hpp"
 #include "bim/model/element_id.hpp"
 #include "bim/model/level.hpp"
 #include "bim/model/straight_wall.hpp"
 #include "bim/model/validation.hpp"
+#include "bim/model/window.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -53,6 +55,25 @@
 // it only when every step succeeded. How the document is stored, and the
 // private journal bookkeeping behind it, never appear in this header: the
 // lifecycle surface is a path and a result code.
+//
+// P1-VS2-T002 (Hosted Runtime & Dependency Recompute; Architecture Gate
+// BIM-AG-P1-VS2-T002) extends the same runtime with hosted Door and Window live
+// state. A Door or Window is hosted by exactly one StraightWall, named by its
+// host_wall_id, and shares the one global ElementId namespace with Levels and
+// walls. The public delta is AddDoor, AddWindow, UpdateDoor, UpdateWindow,
+// FindDoor, FindWindow, ListDoors, ListWindows, the two appended result codes
+// HostedOpeningOutOfBounds and HostedOpeningConflict, and the extension of
+// DeleteElement to hosted elements and to the wall-with-hosted-children rule.
+// Hosting is validated against the host wall with exact comparisons only (no
+// epsilon, no clipping, no automatic shifting), and every wall edit revalidates
+// every hosted child before anything is published. A hosted element has no
+// geometry of its own: FindWallGeometry still returns the existing neutral base
+// wall extrusion, and no opening geometry type appears in this header. Neither
+// the runtime graph nor any runtime identity is exposed.
+//
+// Until the persistence schema learns about hosted elements (a later task), Save
+// of a document that holds any Door or Window fails closed with
+// PersistenceFailure instead of silently omitting them.
 
 namespace bim::document {
 
@@ -61,17 +82,20 @@ namespace bim::document {
 enum class DocumentResultCode : std::uint8_t {
     Ok,
     InvalidElement,         // the element value failed structural model validation
-    DuplicateElementId,     // the ElementId is already used by a Level or a StraightWall
+    DuplicateElementId,     // the ElementId is already used by a Level, wall, Door or Window
     LevelNotFound,          // the referenced hosting Level does not exist
-    ElementNotFound,        // the update target does not exist
-    ElementKindMismatch,    // the update target exists, but as the other element kind
-    RehostNotAllowed,       // a StraightWall update tried to change its hosting Level
+    ElementNotFound,        // the update target, or a hosted element's host wall, does not exist
+    ElementKindMismatch,    // the target (or host wall) exists, but as another element kind
+    RehostNotAllowed,       // an update tried to change the host (wall's Level; opening's wall)
     NodeIdExhausted,        // the private runtime identity space is exhausted
     GraphRejected,          // the private dependency graph refused a registration or edge
     DerivedGeometryInvalid, // derived wall geometry overflowed or was not finite
     RecomputeFailed,        // dependency recompute failed or found inconsistent runtime state
     InternalFailure,        // an allocation, library or internal-invariant failure was contained
-    ElementHasDependents,   // a Level cannot be deleted while any StraightWall is hosted by it
+    ElementHasDependents,   // a Level / wall cannot be deleted while it still hosts children
+    // Appended by P1-VS2-T002; every value above keeps its numeric value.
+    HostedOpeningOutOfBounds, // a Door / Window does not strictly fit its host wall
+    HostedOpeningConflict,    // another opening on the same wall overlaps or touches
 };
 
 // Stable diagnostic name of a code; an out-of-range value yields "Unknown".
@@ -162,12 +186,44 @@ public:
     // InvalidElement, DerivedGeometryInvalid.
     [[nodiscard]] DocumentResult UpdateStraightWall(const bim::model::StraightWall& wall) noexcept;
 
-    // Deletes an existing StraightWall, or an existing Level that hosts no
-    // StraightWall. There is no cascade: a Level that still hosts one or more
-    // walls is rejected with ElementHasDependents, and nothing is re-hosted.
-    // Fails with ElementNotFound when the id names no element. Every failure
-    // leaves all committed state exactly as it was, and the survivors keep
-    // their private runtime association unchanged.
+    // Adds a Door hosted by an existing StraightWall (door.host_wall_id).
+    // Checks, in this order: structural model validation (InvalidElement, with
+    // the exact ValidationCode), global ElementId uniqueness across Levels,
+    // walls, Doors and Windows (DuplicateElementId), the host wall (ElementNotFound
+    // when absent, ElementKindMismatch when the id names a Level, Door or
+    // Window), strict fit inside the host wall (HostedOpeningOutOfBounds) and
+    // strict separation from every other opening on the wall
+    // (HostedOpeningConflict). Any other failure is a contained
+    // NodeIdExhausted / GraphRejected / DerivedGeometryInvalid / RecomputeFailed /
+    // InternalFailure. Strict fit means center_u - width / 2 > 0,
+    // center_u + width / 2 < wall axis length and height < wall height, with no
+    // tolerance of any kind; touching or crossing either wall end is out of
+    // bounds. Two openings on one wall must have strictly separated U intervals,
+    // whatever their kinds and heights. A failure changes nothing observable.
+    [[nodiscard]] DocumentResult AddDoor(const bim::model::Door& door) noexcept;
+
+    // Adds a Window hosted by an existing StraightWall. Identical to AddDoor,
+    // except that the vertical rule is sill_height + height < wall height.
+    [[nodiscard]] DocumentResult AddWindow(const bim::model::Window& window) noexcept;
+
+    // Replaces the defining values of an existing Door (identified by door.id).
+    // The host cannot change: a different host_wall_id fails with
+    // RehostNotAllowed. Other failures: ElementNotFound, ElementKindMismatch
+    // (the id names another kind), InvalidElement, HostedOpeningOutOfBounds,
+    // HostedOpeningConflict (the candidate is checked against the other openings,
+    // never against itself), and the contained internal failures.
+    [[nodiscard]] DocumentResult UpdateDoor(const bim::model::Door& door) noexcept;
+
+    // Replaces the defining values of an existing Window; as UpdateDoor.
+    [[nodiscard]] DocumentResult UpdateWindow(const bim::model::Window& window) noexcept;
+
+    // Deletes an existing Door or Window, an existing StraightWall that hosts
+    // no Door or Window, or an existing Level that hosts no StraightWall. There
+    // is no cascade: a wall that still hosts openings, or a Level that still
+    // hosts walls, is rejected with ElementHasDependents, and nothing is
+    // re-hosted. Fails with ElementNotFound when the id names no element. Every
+    // failure leaves all committed state exactly as it was, and the survivors
+    // keep their private runtime association unchanged.
     [[nodiscard]] DocumentResult DeleteElement(const bim::model::ElementId& id) noexcept;
 
     // Committed value reads. Each returns a copy of the committed value, or
@@ -178,6 +234,10 @@ public:
     FindLevel(const bim::model::ElementId& id) const noexcept;
     [[nodiscard]] std::optional<bim::model::StraightWall>
     FindStraightWall(const bim::model::ElementId& id) const noexcept;
+    [[nodiscard]] std::optional<bim::model::Door>
+    FindDoor(const bim::model::ElementId& id) const noexcept;
+    [[nodiscard]] std::optional<bim::model::Window>
+    FindWindow(const bim::model::ElementId& id) const noexcept;
 
     // The committed derived neutral extrusion specification of a wall.
     [[nodiscard]] std::optional<bim::geometry_api::LinearExtrusionSpec>
@@ -191,11 +251,16 @@ public:
     // they never expose or modify internal state.
     [[nodiscard]] std::vector<bim::model::Level> ListLevels() const;
     [[nodiscard]] std::vector<bim::model::StraightWall> ListStraightWalls() const;
+    [[nodiscard]] std::vector<bim::model::Door> ListDoors() const;
+    [[nodiscard]] std::vector<bim::model::Window> ListWindows() const;
 
     // Durably saves the document to `path`. One atomic step persists the
     // complete authoritative Level / StraightWall state and every pending
     // journal record of the mutations made since the last successful save (or
     // since the document was opened); previously saved journal history is kept.
+    // A document that holds any Door or Window cannot be saved yet: it fails
+    // closed with PersistenceFailure and nothing is written, so hosted elements
+    // are never silently dropped from a saved file.
     // A missing file is created. An unchanged document saves its state again and
     // adds no journal record, because there is nothing pending.
     //

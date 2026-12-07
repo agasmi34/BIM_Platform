@@ -225,7 +225,8 @@ void RunRaw(const std::filesystem::path& path, std::initializer_list<std::string
 
 } // namespace
 
-TEST_CASE("lifecycle result codes are a separate contract and DocumentResultCode is not extended",
+TEST_CASE("lifecycle result codes are a separate contract and DocumentResultCode extends only by "
+          "append",
           "[p1_t004][save_reopen]") {
     REQUIRE(std::string(bim::document::ToString(DocumentLifecycleResultCode::Ok)) == "Ok");
     REQUIRE(std::string(bim::document::ToString(DocumentLifecycleResultCode::PersistenceFailure)) ==
@@ -245,10 +246,18 @@ TEST_CASE("lifecycle result codes are a separate contract and DocumentResultCode
     REQUIRE_FALSE(
         DocumentLifecycleResult{.code = DocumentLifecycleResultCode::PersistenceFailure}.ok());
 
-    // The mutation result contract kept exactly its P1-T003 enumerators: the
-    // last one is ElementHasDependents (12) and the next value is unknown.
+    // The mutation result contract keeps its pre-existing P1-T003 numeric values
+    // (ElementHasDependents is still 12) and carries no lifecycle enumerator.
+    // P1-VS2-T002 appended exactly two hosted-opening codes after it (append-only
+    // extension is allowed); the first value past them is unknown.
     REQUIRE(static_cast<int>(DocumentResultCode::ElementHasDependents) == 12);
-    REQUIRE(std::string(bim::document::ToString(static_cast<DocumentResultCode>(13))) == "Unknown");
+    REQUIRE(static_cast<int>(DocumentResultCode::HostedOpeningOutOfBounds) == 13);
+    REQUIRE(static_cast<int>(DocumentResultCode::HostedOpeningConflict) == 14);
+    REQUIRE(std::string(bim::document::ToString(DocumentResultCode::HostedOpeningOutOfBounds)) ==
+            "HostedOpeningOutOfBounds");
+    REQUIRE(std::string(bim::document::ToString(DocumentResultCode::HostedOpeningConflict)) ==
+            "HostedOpeningConflict");
+    REQUIRE(std::string(bim::document::ToString(static_cast<DocumentResultCode>(15))) == "Unknown");
 }
 
 TEST_CASE("a saved document reopens with identical values, order and regenerated geometry",

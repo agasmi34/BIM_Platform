@@ -770,3 +770,21 @@ target_link_libraries(integration_p1_t006_vs1_e2e
 target_compile_features(integration_p1_t006_vs1_e2e PRIVATE cxx_std_20)
 bim_apply_warnings(integration_p1_t006_vs1_e2e)
 add_test(NAME integration_p1_t006_vs1_e2e COMMAND integration_p1_t006_vs1_e2e)
+
+# --- P1-VS2-T002 Hosted Runtime & Dependency Recompute (Architecture Gate
+# BIM-AG-P1-VS2-T002; Implementation Brief BIM-IB-P1-VS2-T002). Public-API
+# integration proof of hosted recompute, wall-edit revalidation, whole-mutation
+# atomicity, deletion and the fail-closed Save of hosted state. Links ONLY
+# bim::document and Catch2: no private DependencyGraph state is reachable. Exactly
+# one new CTest registration.
+add_executable(integration_p1_vs2_t002_hosted_recompute
+    integration_p1_vs2_t002_hosted_recompute.cpp
+)
+target_link_libraries(integration_p1_vs2_t002_hosted_recompute
+    PRIVATE
+        bim::document
+        Catch2::Catch2WithMain
+)
+target_compile_features(integration_p1_vs2_t002_hosted_recompute PRIVATE cxx_std_20)
+bim_apply_warnings(integration_p1_vs2_t002_hosted_recompute)
+add_test(NAME integration_p1_vs2_t002_hosted_recompute COMMAND integration_p1_vs2_t002_hosted_recompute)

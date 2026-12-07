@@ -347,3 +347,20 @@ target_link_libraries(unit_p1_vs2_t001_hosted_elements_domain
 target_compile_features(unit_p1_vs2_t001_hosted_elements_domain PRIVATE cxx_std_20)
 bim_apply_warnings(unit_p1_vs2_t001_hosted_elements_domain)
 add_test(NAME unit_p1_vs2_t001_hosted_elements_domain COMMAND unit_p1_vs2_t001_hosted_elements_domain)
+
+# --- P1-VS2-T002 Hosted Runtime & Dependency Recompute (Architecture Gate
+# BIM-AG-P1-VS2-T002; Implementation Brief BIM-IB-P1-VS2-T002). Public-API unit
+# proof of the hosted Door / Window runtime. Links ONLY bim::document and Catch2:
+# it deliberately never links bim::dependency_graph, so the private runtime graph
+# is provably unreachable from the proof. Exactly one new CTest registration.
+add_executable(unit_p1_vs2_t002_hosted_runtime
+    unit_p1_vs2_t002_hosted_runtime.cpp
+)
+target_link_libraries(unit_p1_vs2_t002_hosted_runtime
+    PRIVATE
+        bim::document
+        Catch2::Catch2WithMain
+)
+target_compile_features(unit_p1_vs2_t002_hosted_runtime PRIVATE cxx_std_20)
+bim_apply_warnings(unit_p1_vs2_t002_hosted_runtime)
+add_test(NAME unit_p1_vs2_t002_hosted_runtime COMMAND unit_p1_vs2_t002_hosted_runtime)

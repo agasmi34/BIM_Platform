@@ -12,8 +12,10 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -50,6 +52,20 @@
 // never replayed, it is not authoritative state and it is not undo/redo. This
 // file is the only place that names persistence or transaction types; neither
 // appears in the public header.
+//
+// P1-VS2-T002 (Architecture Gate BIM-AG-P1-VS2-T002) adds hosted Door and Window
+// ownership to the same staged State, with the same law. A Door or Window owns
+// one private runtime node and one ExplicitSemantic hosted -> StraightWall edge;
+// there is never a StraightWall -> hosted edge, an opening pseudo-node or a
+// derived node. A hosted node has no geometry of its own, but it is a valid
+// planned node, and its dirtiness propagates downstream to the host wall, which
+// is then re-evaluated. Hosting rules (strict fit, strict separation) are exact
+// comparisons with no tolerance and are checked on the staged copy before any
+// staged value is replaced; a wall edit revalidates every hosted child, so an
+// invalid hosted result can never be published. Hosted mutations do not prepare
+// journal transactions: the journal contract is the five frozen P1-T004 kinds,
+// and hosted journaling belongs to the persistence schema task. Save refuses a
+// document that holds a Door or Window instead of silently omitting it.
 
 namespace bim::document {
 
@@ -59,10 +75,12 @@ using bim::geometry_api::LinearExtrusionSpec;
 using bim::geometry_api::Point3;
 using bim::geometry_api::RectangleProfile3;
 using bim::geometry_api::Vector3;
+using bim::model::Door;
 using bim::model::ElementId;
 using bim::model::Level;
 using bim::model::StraightWall;
 using bim::model::ValidationCode;
+using bim::model::Window;
 
 namespace detail {
 
@@ -72,9 +90,13 @@ namespace detail {
 struct State {
     std::map<ElementId, Level> levels;
     std::map<ElementId, StraightWall> walls;
+    // Hosted openings (P1-VS2-T002). Each names a live wall as its host. They
+    // have no cached geometry: only walls do.
+    std::map<ElementId, Door> doors;
+    std::map<ElementId, Window> windows;
     // Strict one-to-one runtime association between the durable ElementId and
-    // the graph's runtime-only node identity. Levels and walls share one
-    // ElementId namespace, so one pair of maps covers both kinds.
+    // the graph's runtime-only node identity. Levels, walls, Doors and Windows
+    // share one ElementId namespace, so one pair of maps covers all four kinds.
     std::map<ElementId, dg::NodeId> element_to_node;
     std::map<dg::NodeId, ElementId> node_to_element;
     dg::DependencyGraph graph;
@@ -211,7 +233,167 @@ namespace {
 }
 
 [[nodiscard]] bool IsUsedElementId(const detail::State& state, const ElementId& id) {
-    return state.levels.contains(id) || state.walls.contains(id);
+    return state.levels.contains(id) || state.walls.contains(id) || state.doors.contains(id) ||
+           state.windows.contains(id);
+}
+
+// --- hosted openings (P1-VS2-T002) ------------------------------------------
+
+// Length of a wall's axis, computed exactly as DeriveWallGeometry computes it.
+// Empty when the length is not finite or not positive, so a hosting comparison
+// can never silently succeed against a degenerate wall.
+[[nodiscard]] std::optional<double> WallAxisLength(const StraightWall& wall) noexcept {
+    const double dx = wall.end.x - wall.start.x;
+    const double dy = wall.end.y - wall.start.y;
+    if (!AllFinite({dx, dy})) {
+        return std::nullopt;
+    }
+    const double length = std::hypot(dx, dy);
+    if (!std::isfinite(length) || !(length > 0.0)) {
+        return std::nullopt;
+    }
+    return length;
+}
+
+// The shared, kind-independent view of an opening used by the hosting rules.
+// `top` is the height of the opening's upper edge above the wall base: the door
+// height, or sill_height + height for a window.
+struct OpeningView {
+    ElementId id;
+    ElementId host_wall_id;
+    double center_u = 0.0;
+    double width = 0.0;
+    double top = 0.0;
+};
+
+[[nodiscard]] OpeningView ViewOf(const Door& door) noexcept {
+    return OpeningView{door.id, door.host_wall_id, door.center_u, door.width, door.height};
+}
+
+[[nodiscard]] OpeningView ViewOf(const Window& window) noexcept {
+    return OpeningView{window.id, window.host_wall_id, window.center_u, window.width,
+                       window.sill_height + window.height};
+}
+
+[[nodiscard]] bim::model::ValidationResult ValidateOpening(const Door& door) noexcept {
+    return bim::model::ValidateDoor(door);
+}
+
+[[nodiscard]] bim::model::ValidationResult ValidateOpening(const Window& window) noexcept {
+    return bim::model::ValidateWindow(window);
+}
+
+// The U interval [lo, hi] an opening occupies along its host wall.
+struct UInterval {
+    double lo = 0.0;
+    double hi = 0.0;
+};
+
+[[nodiscard]] UInterval IntervalOf(const OpeningView& opening) noexcept {
+    const double half = opening.width / 2.0;
+    return UInterval{opening.center_u - half, opening.center_u + half};
+}
+
+// Strict fit inside `wall`: lo > 0, hi < axis length, top < wall height. Equality
+// is invalid and there is no tolerance. Every comparison is written in the
+// positive form, so a non-finite value (an overflowed sum, say) fails closed.
+[[nodiscard]] bool OpeningFitsWall(const OpeningView& opening, const StraightWall& wall) noexcept {
+    const std::optional<double> length = WallAxisLength(wall);
+    if (!length.has_value()) {
+        return false;
+    }
+    const UInterval interval = IntervalOf(opening);
+    if (!AllFinite({interval.lo, interval.hi, opening.top, wall.height})) {
+        return false;
+    }
+    return interval.lo > 0.0 && interval.hi < *length && opening.top < wall.height;
+}
+
+// Two openings on one wall are legal only when their U intervals are strictly
+// separated: touching is a conflict, and so is any comparison that is not
+// decidable (NaN), which keeps the rule fail-closed.
+[[nodiscard]] bool StrictlySeparated(const UInterval& a, const UInterval& b) noexcept {
+    return a.hi < b.lo || b.hi < a.lo;
+}
+
+// Calls `visit(const OpeningView&)` for every Door and Window hosted by
+// `wall_id`, in the deterministic order Doors (ElementId ascending) then
+// Windows (ElementId ascending).
+template <typename Visitor>
+void ForEachHostedOpening(const detail::State& state, const ElementId& wall_id, Visitor&& visit) {
+    for (const auto& entry : state.doors) {
+        if (entry.second.host_wall_id == wall_id) {
+            visit(ViewOf(entry.second));
+        }
+    }
+    for (const auto& entry : state.windows) {
+        if (entry.second.host_wall_id == wall_id) {
+            visit(ViewOf(entry.second));
+        }
+    }
+}
+
+// Whether `opening` is strictly separated from every other opening on its host
+// wall. The opening itself (same ElementId, on an update) is never compared
+// with itself.
+[[nodiscard]] bool SeparatedFromOthers(const detail::State& state, const OpeningView& opening) {
+    const UInterval mine = IntervalOf(opening);
+    bool separated = true;
+    ForEachHostedOpening(state, opening.host_wall_id, [&](const OpeningView& other) {
+        if (other.id != opening.id && !StrictlySeparated(mine, IntervalOf(other))) {
+            separated = false;
+        }
+    });
+    return separated;
+}
+
+// Revalidates every opening hosted by `wall_id` against `wall` (the candidate
+// wall of a wall edit, still unpublished): first every fit, then every pair
+// separation. Returns Ok, HostedOpeningOutOfBounds or HostedOpeningConflict.
+[[nodiscard]] DocumentResult
+RevalidateHostedOn(const detail::State& state, const ElementId& wall_id, const StraightWall& wall) {
+    std::vector<OpeningView> hosted;
+    ForEachHostedOpening(state, wall_id,
+                         [&hosted](const OpeningView& opening) { hosted.push_back(opening); });
+    for (const OpeningView& opening : hosted) {
+        if (!OpeningFitsWall(opening, wall)) {
+            return Fail(DocumentResultCode::HostedOpeningOutOfBounds);
+        }
+    }
+    for (std::size_t i = 0; i < hosted.size(); ++i) {
+        for (std::size_t j = i + 1; j < hosted.size(); ++j) {
+            if (!StrictlySeparated(IntervalOf(hosted[i]), IntervalOf(hosted[j]))) {
+                return Fail(DocumentResultCode::HostedOpeningConflict);
+            }
+        }
+    }
+    return DocumentResult{};
+}
+
+// Resolves the host wall of an opening: Ok with the wall, ElementNotFound when
+// the id names nothing, ElementKindMismatch when it names a non-wall element.
+[[nodiscard]] DocumentResultCode ResolveHostWall(const detail::State& state,
+                                                 const ElementId& host_wall_id,
+                                                 const StraightWall*& out_wall) noexcept {
+    const auto wall = state.walls.find(host_wall_id);
+    if (wall != state.walls.end()) {
+        out_wall = &wall->second;
+        return DocumentResultCode::Ok;
+    }
+    return IsUsedElementId(state, host_wall_id) ? DocumentResultCode::ElementKindMismatch
+                                                : DocumentResultCode::ElementNotFound;
+}
+
+// Strict fit, then strict separation, of `opening` against the staged state.
+[[nodiscard]] DocumentResult CheckPlacement(const detail::State& state, const OpeningView& opening,
+                                            const StraightWall& wall) {
+    if (!OpeningFitsWall(opening, wall)) {
+        return Fail(DocumentResultCode::HostedOpeningOutOfBounds);
+    }
+    if (!SeparatedFromOthers(state, opening)) {
+        return Fail(DocumentResultCode::HostedOpeningConflict);
+    }
+    return DocumentResult{};
 }
 
 // The five frozen P1-T004 journal record kinds (Architecture Gate
@@ -266,11 +448,19 @@ constexpr std::string_view kJournalKindDeleteElement = "bim.document.delete_elem
         if (element == state.node_to_element.end()) {
             return Fail(DocumentResultCode::RecomputeFailed);
         }
-        // Only StraightWalls are evaluated in P1-T002; a planned node that is
-        // not a committed/staged wall is inconsistent runtime state.
+        // A planned node is a StraightWall (evaluated below) or a hosted Door /
+        // Window, which has no derived geometry of its own: evaluating it is a
+        // trivially successful no-op whose only effect is that its dirtiness
+        // propagated to the host wall. Anything else is inconsistent state.
         const auto wall = state.walls.find(element->second);
         if (wall == state.walls.end()) {
-            return Fail(DocumentResultCode::RecomputeFailed);
+            if (!state.doors.contains(element->second) &&
+                !state.windows.contains(element->second)) {
+                return Fail(DocumentResultCode::RecomputeFailed);
+            }
+            outcomes.push_back(
+                dg::NodeEvaluationOutcome{.node = node, .status = dg::EvaluationStatus::Success});
+            continue;
         }
         const auto level = state.levels.find(wall->second.level_id);
         if (level == state.levels.end()) {
@@ -302,12 +492,16 @@ constexpr std::string_view kJournalKindDeleteElement = "bim.document.delete_elem
 }
 
 // Verifies the runtime invariants of a staged state before it is published:
-// disjoint Level/wall namespaces; a strict reciprocal one-to-one
-// ElementId <-> node mapping covering every element; one graph node per
-// element, all Clean; exactly one ExplicitSemantic Level -> wall edge per
-// wall; and one cached geometry entry per wall (none for a Level).
+// disjoint Level / wall / Door / Window namespaces; a strict reciprocal one-to-one
+// ElementId <-> node mapping covering every element; one graph node per element,
+// all Clean; exactly the semantic edge set - one ExplicitSemantic Level -> wall
+// edge per wall and one ExplicitSemantic hosted -> wall edge per Door and Window,
+// and nothing else (no reverse host edge, no pseudo-node); one cached geometry
+// entry per wall (none for a Level or an opening); and every opening hosted by a
+// live wall.
 [[nodiscard]] bool InvariantsHold(const detail::State& state) {
-    const std::size_t element_count = state.levels.size() + state.walls.size();
+    const std::size_t element_count =
+        state.levels.size() + state.walls.size() + state.doors.size() + state.windows.size();
     if (state.element_to_node.size() != element_count ||
         state.node_to_element.size() != element_count ||
         state.wall_geometry.size() != state.walls.size()) {
@@ -323,21 +517,48 @@ constexpr std::string_view kJournalKindDeleteElement = "bim.document.delete_elem
         return reverse != state.node_to_element.end() && reverse->second == id;
     };
 
+    // The expected semantic edge set, as (upstream, downstream) node pairs.
+    std::set<std::pair<dg::NodeId, dg::NodeId>> expected_edges;
+    const auto expect_edge = [&](const ElementId& upstream_id, const ElementId& downstream_id) {
+        const auto upstream = state.element_to_node.find(upstream_id);
+        const auto downstream = state.element_to_node.find(downstream_id);
+        if (upstream == state.element_to_node.end() || downstream == state.element_to_node.end()) {
+            return false;
+        }
+        return expected_edges.emplace(upstream->second, downstream->second).second;
+    };
+
     for (const auto& [id, level] : state.levels) {
-        if (level.id != id || state.walls.contains(id) || !mapped_both_ways(id) ||
+        if (level.id != id || state.walls.contains(id) || state.doors.contains(id) ||
+            state.windows.contains(id) || !mapped_both_ways(id) ||
             state.wall_geometry.contains(id)) {
             return false;
         }
     }
     for (const auto& [id, wall] : state.walls) {
-        if (wall.id != id || !state.levels.contains(wall.level_id) || !mapped_both_ways(id) ||
-            !state.wall_geometry.contains(id)) {
+        if (wall.id != id || state.doors.contains(id) || state.windows.contains(id) ||
+            !state.levels.contains(wall.level_id) || !mapped_both_ways(id) ||
+            !state.wall_geometry.contains(id) || !expect_edge(wall.level_id, id)) {
+            return false;
+        }
+    }
+    for (const auto& [id, door] : state.doors) {
+        if (door.id != id || state.windows.contains(id) ||
+            !state.walls.contains(door.host_wall_id) || !mapped_both_ways(id) ||
+            state.wall_geometry.contains(id) || !expect_edge(id, door.host_wall_id)) {
+            return false;
+        }
+    }
+    for (const auto& [id, window] : state.windows) {
+        if (window.id != id || !state.walls.contains(window.host_wall_id) ||
+            !mapped_both_ways(id) || state.wall_geometry.contains(id) ||
+            !expect_edge(id, window.host_wall_id)) {
             return false;
         }
     }
 
     const dg::GraphSnapshot snapshot = state.graph.Snapshot();
-    if (snapshot.nodes.size() != element_count || snapshot.edges.size() != state.walls.size()) {
+    if (snapshot.nodes.size() != element_count || snapshot.edges.size() != expected_edges.size()) {
         return false;
     }
     for (const dg::SnapshotNode& node : snapshot.nodes) {
@@ -346,19 +567,8 @@ constexpr std::string_view kJournalKindDeleteElement = "bim.document.delete_elem
         }
     }
     for (const dg::SnapshotEdge& edge : snapshot.edges) {
-        if (edge.provenance != dg::DependencyProvenance::ExplicitSemantic) {
-            return false;
-        }
-        const auto downstream = state.node_to_element.find(edge.downstream);
-        if (downstream == state.node_to_element.end()) {
-            return false;
-        }
-        const auto wall = state.walls.find(downstream->second);
-        if (wall == state.walls.end()) {
-            return false;
-        }
-        const auto host = state.element_to_node.find(wall->second.level_id);
-        if (host == state.element_to_node.end() || host->second != edge.upstream) {
+        if (edge.provenance != dg::DependencyProvenance::ExplicitSemantic ||
+            !expected_edges.contains({edge.upstream, edge.downstream})) {
             return false;
         }
     }
@@ -379,7 +589,8 @@ constexpr std::string_view kJournalKindDeleteElement = "bim.document.delete_elem
 }
 
 // Replaces the staged graph by a freshly constructed one built only from the
-// surviving staged state (Architecture Gate BIM-AG-P1-T003 section 6). The
+// surviving staged state (Architecture Gate BIM-AG-P1-T003 section 6, extended
+// by BIM-AG-P1-VS2-T002 with the hosted -> wall edges). The
 // graph has no node-removal operation and gets none: after a deletion a new
 // private graph is registered from the surviving identity mapping and the
 // surviving Level -> StraightWall relationships. Every survivor is registered
@@ -411,6 +622,34 @@ constexpr std::string_view kJournalKindDeleteElement = "bim.document.delete_elem
                                 dg::DependencyProvenance::ExplicitSemantic)
                  .ok()) {
             return Fail(DocumentResultCode::GraphRejected);
+        }
+    }
+    // Every surviving Door and Window receives exactly one ExplicitSemantic
+    // hosted -> wall edge, the same edge AddHostedStaged() creates.
+    const auto add_hosted_edge = [&](const ElementId& hosted_id, const ElementId& wall_id) {
+        const auto hosted = state.element_to_node.find(hosted_id);
+        const auto wall = state.element_to_node.find(wall_id);
+        if (hosted == state.element_to_node.end() || wall == state.element_to_node.end()) {
+            return Fail(DocumentResultCode::InternalFailure);
+        }
+        if (!rebuilt
+                 .AddDependency(hosted->second, wall->second,
+                                dg::DependencyProvenance::ExplicitSemantic)
+                 .ok()) {
+            return Fail(DocumentResultCode::GraphRejected);
+        }
+        return DocumentResult{};
+    };
+    for (const auto& entry : state.doors) {
+        if (const DocumentResult edge = add_hosted_edge(entry.first, entry.second.host_wall_id);
+            !edge.ok()) {
+            return edge;
+        }
+    }
+    for (const auto& entry : state.windows) {
+        if (const DocumentResult edge = add_hosted_edge(entry.first, entry.second.host_wall_id);
+            !edge.ok()) {
+            return edge;
         }
     }
     state.graph = std::move(rebuilt);
@@ -485,8 +724,9 @@ constexpr std::string_view kJournalKindDeleteElement = "bim.document.delete_elem
                                                         double elevation) {
     const auto existing = state.levels.find(id);
     if (existing == state.levels.end()) {
-        return Fail(state.walls.contains(id) ? DocumentResultCode::ElementKindMismatch
-                                             : DocumentResultCode::ElementNotFound);
+        // Wrong-kind detection spans every element kind: a wall, Door or Window id.
+        return Fail(IsUsedElementId(state, id) ? DocumentResultCode::ElementKindMismatch
+                                               : DocumentResultCode::ElementNotFound);
     }
     const Level candidate{.id = id, .elevation = elevation};
     if (const auto validation = bim::model::ValidateLevel(candidate); !validation.ok()) {
@@ -512,8 +752,9 @@ constexpr std::string_view kJournalKindDeleteElement = "bim.document.delete_elem
                                                       const StraightWall& wall) {
     const auto existing = state.walls.find(wall.id);
     if (existing == state.walls.end()) {
-        return Fail(state.levels.contains(wall.id) ? DocumentResultCode::ElementKindMismatch
-                                                   : DocumentResultCode::ElementNotFound);
+        // Wrong-kind detection spans every element kind: a Level, Door or Window id.
+        return Fail(IsUsedElementId(state, wall.id) ? DocumentResultCode::ElementKindMismatch
+                                                    : DocumentResultCode::ElementNotFound);
     }
     if (const auto validation = bim::model::ValidateStraightWall(wall); !validation.ok()) {
         return FailInvalid(validation.code);
@@ -527,6 +768,12 @@ constexpr std::string_view kJournalKindDeleteElement = "bim.document.delete_elem
     if (node == state.element_to_node.end()) {
         return Fail(DocumentResultCode::InternalFailure);
     }
+    // Every Door / Window hosted by this wall must still fit the candidate wall
+    // and stay strictly separated, or the whole edit is rejected before the
+    // staged wall is replaced.
+    if (const DocumentResult hosted = RevalidateHostedOn(state, wall.id, wall); !hosted.ok()) {
+        return hosted;
+    }
 
     existing->second = wall;
 
@@ -536,12 +783,136 @@ constexpr std::string_view kJournalKindDeleteElement = "bim.document.delete_elem
     return RecomputeStaged(state);
 }
 
-// Deletes a StraightWall, or a Level that hosts no StraightWall. Level deletion
-// never cascades and never re-hosts: a Level with any dependent wall is refused
-// before anything is touched.
+// --- hosted mutations, shared by Door and Window ----------------------------
+
+// The staged container of one opening kind.
+template <typename Opening>
+[[nodiscard]] std::map<ElementId, Opening>& OpeningStore(detail::State& state) noexcept {
+    if constexpr (std::is_same_v<Opening, Door>) {
+        return state.doors;
+    } else {
+        return state.windows;
+    }
+}
+
+// The order of checks is part of the contract: structural validation, global
+// ElementId uniqueness, host existence, host kind, strict fit, strict
+// separation, then runtime registration, graph edge and recompute. The hosted
+// node is marked Dirty, which also dirties its host wall (the only downstream);
+// the recompute plan then evaluates the opening (no geometry) before the wall.
+template <typename Opening>
+[[nodiscard]] DocumentResult AddHostedStaged(detail::State& state, const Opening& opening) {
+    if (const auto validation = ValidateOpening(opening); !validation.ok()) {
+        return FailInvalid(validation.code);
+    }
+    if (IsUsedElementId(state, opening.id)) {
+        return Fail(DocumentResultCode::DuplicateElementId);
+    }
+    const StraightWall* host_wall = nullptr;
+    if (const DocumentResultCode host = ResolveHostWall(state, opening.host_wall_id, host_wall);
+        host != DocumentResultCode::Ok) {
+        return Fail(host);
+    }
+    if (const DocumentResult placement = CheckPlacement(state, ViewOf(opening), *host_wall);
+        !placement.ok()) {
+        return placement;
+    }
+    const auto host_node = state.element_to_node.find(opening.host_wall_id);
+    if (host_node == state.element_to_node.end()) {
+        return Fail(DocumentResultCode::InternalFailure);
+    }
+    const dg::NodeId wall_node = host_node->second;
+
+    dg::NodeId opening_node{};
+    if (!AllocateNodeId(state, opening_node)) {
+        return Fail(DocumentResultCode::NodeIdExhausted);
+    }
+    if (!state.graph.AddNode(opening_node).ok()) {
+        return Fail(DocumentResultCode::GraphRejected);
+    }
+    // hosted -> StraightWall, ExplicitSemantic: the wall depends on its openings.
+    if (!state.graph
+             .AddDependency(opening_node, wall_node, dg::DependencyProvenance::ExplicitSemantic)
+             .ok()) {
+        return Fail(DocumentResultCode::GraphRejected);
+    }
+    OpeningStore<Opening>(state).emplace(opening.id, opening);
+    if (!RegisterMapping(state, opening.id, opening_node)) {
+        return Fail(DocumentResultCode::InternalFailure);
+    }
+    if (!state.graph.MarkDirty(opening_node).ok()) {
+        return Fail(DocumentResultCode::GraphRejected);
+    }
+    return RecomputeStaged(state);
+}
+
+template <typename Opening>
+[[nodiscard]] DocumentResult UpdateHostedStaged(detail::State& state, const Opening& opening) {
+    auto& store = OpeningStore<Opening>(state);
+    const auto existing = store.find(opening.id);
+    if (existing == store.end()) {
+        return Fail(IsUsedElementId(state, opening.id) ? DocumentResultCode::ElementKindMismatch
+                                                       : DocumentResultCode::ElementNotFound);
+    }
+    if (const auto validation = ValidateOpening(opening); !validation.ok()) {
+        return FailInvalid(validation.code);
+    }
+    // The id is the lookup key. The host wall may not change: no delete-and-
+    // recreate re-host exists.
+    if (opening.host_wall_id != existing->second.host_wall_id) {
+        return Fail(DocumentResultCode::RehostNotAllowed);
+    }
+    const StraightWall* host_wall = nullptr;
+    if (const DocumentResultCode host = ResolveHostWall(state, opening.host_wall_id, host_wall);
+        host != DocumentResultCode::Ok) {
+        return Fail(DocumentResultCode::InternalFailure);
+    }
+    if (const DocumentResult placement = CheckPlacement(state, ViewOf(opening), *host_wall);
+        !placement.ok()) {
+        return placement;
+    }
+    const auto node = state.element_to_node.find(opening.id);
+    if (node == state.element_to_node.end()) {
+        return Fail(DocumentResultCode::InternalFailure);
+    }
+
+    existing->second = opening;
+
+    if (!state.graph.MarkDirty(node->second).ok()) {
+        return Fail(DocumentResultCode::GraphRejected);
+    }
+    return RecomputeStaged(state);
+}
+
+// Deletes a Door or Window, a StraightWall that hosts no opening, or a Level that
+// hosts no StraightWall. Deletion never cascades and never re-hosts: a wall with
+// any hosted opening, or a Level with any dependent wall, is refused before
+// anything is touched.
 [[nodiscard]] DocumentResult DeleteElementStaged(detail::State& state, const ElementId& id) {
+    const auto door = state.doors.find(id);
+    if (door != state.doors.end()) {
+        state.doors.erase(door);
+        if (!UnregisterMapping(state, id)) {
+            return Fail(DocumentResultCode::InternalFailure);
+        }
+        return RebuildGraphStaged(state);
+    }
+    const auto window = state.windows.find(id);
+    if (window != state.windows.end()) {
+        state.windows.erase(window);
+        if (!UnregisterMapping(state, id)) {
+            return Fail(DocumentResultCode::InternalFailure);
+        }
+        return RebuildGraphStaged(state);
+    }
+
     const auto wall = state.walls.find(id);
     if (wall != state.walls.end()) {
+        bool has_hosted = false;
+        ForEachHostedOpening(state, id, [&has_hosted](const OpeningView&) { has_hosted = true; });
+        if (has_hosted) {
+            return Fail(DocumentResultCode::ElementHasDependents);
+        }
         state.wall_geometry.erase(id);
         state.walls.erase(wall);
         if (!UnregisterMapping(state, id)) {
@@ -589,7 +960,9 @@ template <typename Mutation>
         if (!InvariantsHold(*staged)) {
             return Fail(DocumentResultCode::InternalFailure);
         }
-        if (!AppendPendingJournal(*staged, journal_kind, target)) {
+        // An empty kind means the mutation prepares no journal transaction
+        // (hosted openings, whose journaling is a later persistence task).
+        if (!journal_kind.empty() && !AppendPendingJournal(*staged, journal_kind, target)) {
             return Fail(DocumentResultCode::InternalFailure);
         }
         live = std::move(staged);
@@ -629,6 +1002,10 @@ const char* ToString(DocumentResultCode code) noexcept {
             return "InternalFailure";
         case DocumentResultCode::ElementHasDependents:
             return "ElementHasDependents";
+        case DocumentResultCode::HostedOpeningOutOfBounds:
+            return "HostedOpeningOutOfBounds";
+        case DocumentResultCode::HostedOpeningConflict:
+            return "HostedOpeningConflict";
     }
     return "Unknown";
 }
@@ -680,8 +1057,31 @@ DocumentResult Document::UpdateStraightWall(const StraightWall& wall) noexcept {
         [&wall](detail::State& staged) { return UpdateStraightWallStaged(staged, wall); });
 }
 
+DocumentResult Document::AddDoor(const Door& door) noexcept {
+    return RunStaged(state_, std::string_view{}, door.id,
+                     [&door](detail::State& staged) { return AddHostedStaged(staged, door); });
+}
+
+DocumentResult Document::AddWindow(const Window& window) noexcept {
+    return RunStaged(state_, std::string_view{}, window.id,
+                     [&window](detail::State& staged) { return AddHostedStaged(staged, window); });
+}
+
+DocumentResult Document::UpdateDoor(const Door& door) noexcept {
+    return RunStaged(state_, std::string_view{}, door.id,
+                     [&door](detail::State& staged) { return UpdateHostedStaged(staged, door); });
+}
+
+DocumentResult Document::UpdateWindow(const Window& window) noexcept {
+    return RunStaged(state_, std::string_view{}, window.id, [&window](detail::State& staged) {
+        return UpdateHostedStaged(staged, window);
+    });
+}
+
 DocumentResult Document::DeleteElement(const ElementId& id) noexcept {
-    return RunStaged(state_, kJournalKindDeleteElement, id,
+    // Deleting a hosted opening prepares no journal transaction, like adding it.
+    const bool hosted = state_ && (state_->doors.contains(id) || state_->windows.contains(id));
+    return RunStaged(state_, hosted ? std::string_view{} : kJournalKindDeleteElement, id,
                      [&id](detail::State& staged) { return DeleteElementStaged(staged, id); });
 }
 
@@ -702,6 +1102,28 @@ std::optional<StraightWall> Document::FindStraightWall(const ElementId& id) cons
     }
     const auto found = state_->walls.find(id);
     if (found == state_->walls.end()) {
+        return std::nullopt;
+    }
+    return found->second;
+}
+
+std::optional<Door> Document::FindDoor(const ElementId& id) const noexcept {
+    if (!state_) {
+        return std::nullopt;
+    }
+    const auto found = state_->doors.find(id);
+    if (found == state_->doors.end()) {
+        return std::nullopt;
+    }
+    return found->second;
+}
+
+std::optional<Window> Document::FindWindow(const ElementId& id) const noexcept {
+    if (!state_) {
+        return std::nullopt;
+    }
+    const auto found = state_->windows.find(id);
+    if (found == state_->windows.end()) {
         return std::nullopt;
     }
     return found->second;
@@ -745,6 +1167,30 @@ std::vector<StraightWall> Document::ListStraightWalls() const {
     return walls;
 }
 
+std::vector<Door> Document::ListDoors() const {
+    std::vector<Door> doors;
+    if (!state_) {
+        return doors;
+    }
+    doors.reserve(state_->doors.size());
+    for (const auto& entry : state_->doors) {
+        doors.push_back(entry.second);
+    }
+    return doors;
+}
+
+std::vector<Window> Document::ListWindows() const {
+    std::vector<Window> windows;
+    if (!state_) {
+        return windows;
+    }
+    windows.reserve(state_->windows.size());
+    for (const auto& entry : state_->windows) {
+        windows.push_back(entry.second);
+    }
+    return windows;
+}
+
 namespace {
 
 [[nodiscard]] constexpr DocumentLifecycleResult
@@ -779,6 +1225,8 @@ TranslateReconstruction(DocumentResultCode code) noexcept {
         case DocumentResultCode::GraphRejected:
         case DocumentResultCode::InternalFailure:
         case DocumentResultCode::ElementHasDependents:
+        case DocumentResultCode::HostedOpeningOutOfBounds:
+        case DocumentResultCode::HostedOpeningConflict:
             return LifecycleFail(DocumentLifecycleResultCode::InternalFailure);
     }
     return LifecycleFail(DocumentLifecycleResultCode::InternalFailure);
@@ -788,6 +1236,13 @@ TranslateReconstruction(DocumentResultCode code) noexcept {
 
 DocumentLifecycleResult Document::Save(const std::filesystem::path& path) noexcept {
     try {
+        // Hosted openings have no persisted representation yet. Writing the
+        // Level / StraightWall state alone would silently drop them, so a document
+        // that holds any Door or Window fails closed before anything is written
+        // and before the pending journal is touched.
+        if (state_ && (!state_->doors.empty() || !state_->windows.empty())) {
+            return LifecycleFail(DocumentLifecycleResultCode::PersistenceFailure);
+        }
         bim::persistence::DocumentSnapshot snapshot;
         const std::vector<bim::transactions::JournalTransaction> no_pending_journal;
         if (state_) {

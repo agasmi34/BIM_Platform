@@ -733,6 +733,22 @@
 #
 # Scope. R28 reads only <root>/model/**; every other module is out of scope.
 # ==============================================================================
+# P1-VS2-T002 A8-R1 ADDITION NOTE - R22/DOCUMENT_LIFECYCLE_BOUNDARY exact exemption
+#
+# Added for the A8-R1 Compatibility Reconciliation of P1-VS2-T002 (finding
+# A8-01). The third R22 scope (DocumentResultCode carries no persistence
+# enumerator) is a case-insensitive substring scan for Persistence, Sqlite,
+# Journal, Save, Open, Load and Storage. The two hosted-opening result codes
+# HostedOpeningOutOfBounds and HostedOpeningConflict contain "Open" only through
+# the domain word "Opening"; they are not lifecycle enumerators. R22 therefore
+# gained one narrow, exact, case-sensitive WHOLE-IDENTIFIER exemption for exactly
+# those two identifiers. The forbidden token set is unchanged ("Open" is still
+# forbidden), the exemption does not match the substring "Opening" or any other
+# identifier containing "Open", and every other enumerator (for example
+# OpenFailure, PersistenceError, SaveFailure, LoadFailure, JournalError,
+# StorageFailure, or a suffix/case variant of the two exempt names) is still a
+# violation. R1-R21 and R23-R28 are untouched.
+# ==============================================================================
 # ==============================================================================
 # On the first pass through the selected rule(s), every violation found is
 # collected; if any exist, this script calls message(FATAL_ERROR ...), which
@@ -1301,8 +1317,16 @@ endfunction()
 # DocumentLifecycleResultCode never matches because `enum class
 # DocumentResultCode` is not a substring of it) is isolated, and any of the
 # supplied (case-insensitive) substrings inside that body is a violation.
+#
+# A8-R1: the optional fourth argument is a list of exempt enumerator identifiers.
+# Before the substring scan, the body is split into identifiers (every run of
+# non-identifier characters becomes a separator) and each identifier that equals
+# an exempt entry EXACTLY (case-sensitive, whole identifier) is removed. An
+# identifier that merely contains an exempt name, or differs from it in case, is
+# not exempt. With no fourth argument the behaviour is unchanged.
 # ------------------------------------------------------------------------------
 function(bim_scan_files_for_result_code_enum_tokens files tokens rule_id)
+    set(_exempt_identifiers "${ARGN}")
     foreach(f IN LISTS files)
         if(NOT EXISTS "${f}")
             continue()
@@ -1313,7 +1337,13 @@ function(bim_scan_files_for_result_code_enum_tokens files tokens rule_id)
         if(_enum STREQUAL "")
             continue()
         endif()
-        string(TOLOWER "${CMAKE_MATCH_1}" _body_lower)
+        set(_body "${CMAKE_MATCH_1}")
+        if(_exempt_identifiers)
+            string(REGEX REPLACE "[^A-Za-z0-9_]+" ";" _body_ids "${_body}")
+            list(REMOVE_ITEM _body_ids ${_exempt_identifiers})
+            string(REPLACE ";" " " _body "${_body_ids}")
+        endif()
+        string(TOLOWER "${_body}" _body_lower)
         foreach(tok IN LISTS tokens)
             string(TOLOWER "${tok}" _tok_lower)
             string(FIND "${_body_lower}" "${_tok_lower}" _idx)
@@ -2035,9 +2065,12 @@ if(BIM_ARCH_CHECK_RULE STREQUAL "ALL" OR BIM_ARCH_CHECK_RULE STREQUAL "DOCUMENT_
         "DocumentSnapshot" "SaveDocument" "LoadDocument" "document_store" "pending_journal"
     )
     set(_r22_result_code_tokens "Persistence" "Sqlite" "Journal" "Save" "Open" "Load" "Storage")
+    # A8-R1: exact whole-identifier exemption for the two hosted-opening result
+    # codes ("Open" appears only through the domain word "Opening"). Nothing else.
+    set(_r22_exempt_result_codes "HostedOpeningOutOfBounds" "HostedOpeningConflict")
     bim_scan_cmake_link_scope_private_only("${BIM_ARCH_CHECK_ROOT}/document/CMakeLists.txt" "${_r22_restricted_link_targets}" "R22-document-lifecycle-link-scope")
     bim_scan_files_for_tokens_ignoring_comments("${_document_lifecycle_public_headers}" "${_r22_public_tokens}" "R22-document-lifecycle-public-leak")
-    bim_scan_files_for_result_code_enum_tokens("${_document_lifecycle_public_headers}" "${_r22_result_code_tokens}" "R22-document-result-code-extended")
+    bim_scan_files_for_result_code_enum_tokens("${_document_lifecycle_public_headers}" "${_r22_result_code_tokens}" "R22-document-result-code-extended" ${_r22_exempt_result_codes})
 endif()
 
 # ------------------------------------------------------------------------------
