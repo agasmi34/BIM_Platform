@@ -12,9 +12,17 @@
 // inside the transaction (a pending journal id that collides with committed
 // history). The Document-level tests then prove that a failed save leaves the
 // in-memory document and its pending journal untouched.
+//
+// P1-VS2-T004 (Persistence Schema v3) extends the same proof to hosted Doors and
+// Windows: the complete hosted snapshot and every pending journal transaction
+// (including the hosted kinds) are still one atomic durable step. A durable write
+// failure that happens AFTER the snapshot - hosted rows included - was replaced
+// inside the transaction must leave no partial hosted snapshot and no partial
+// journal; the previous durable state stays exact; and the very same in-memory
+// Document saves once the obstacle is gone.
 #include "../../src/persistence/src/detail/journal_store.hpp"
 #include "../../src/persistence/src/detail/schema_v1.hpp"
-#include "../../src/persistence/src/detail/schema_v2.hpp"
+#include "../../src/persistence/src/detail/schema_v3.hpp"
 #include "../../src/persistence/src/detail/sqlite_connection.hpp"
 #include "../../src/persistence/src/detail/sqlite_statement.hpp"
 
@@ -46,10 +54,12 @@ using bim::document::Document;
 using bim::document::DocumentLifecycleResult;
 using bim::document::DocumentLifecycleResultCode;
 using bim::document::DocumentResult;
+using bim::model::Door;
 using bim::model::ElementId;
 using bim::model::Level;
 using bim::model::Point2D;
 using bim::model::StraightWall;
+using bim::model::Window;
 using bim::persistence::DocumentSnapshot;
 using bim::persistence::detail::SqliteConnection;
 using bim::persistence::detail::SqliteStatement;
@@ -128,6 +138,28 @@ DocumentSnapshot SnapshotOne() {
     return snapshot;
 }
 
+// SnapshotOne() plus hosted openings: two Doors and one Window on three
+// different walls (every value is valid; the store checks no fit, the Document
+// does).
+DocumentSnapshot SnapshotHosted() {
+    DocumentSnapshot snapshot = SnapshotOne();
+    snapshot.doors = {
+        Door{
+            .id = Id(0x51), .host_wall_id = Id(0x31), .center_u = 1.5, .width = 0.9, .height = 2.1},
+        Door{.id = Id(0x52),
+             .host_wall_id = Id(0x41),
+             .center_u = 2.0,
+             .width = 1.0,
+             .height = 2.0}};
+    snapshot.windows = {Window{.id = Id(0x61),
+                               .host_wall_id = Id(0x32),
+                               .center_u = 3.0,
+                               .width = 1.2,
+                               .height = 1.0,
+                               .sill_height = 0.9}};
+    return snapshot;
+}
+
 // A different model: one Level (a different one), one wall.
 DocumentSnapshot SnapshotTwo() {
     DocumentSnapshot snapshot;
@@ -163,7 +195,7 @@ std::int64_t ScalarInt64(sqlite3* db, std::string_view sql) {
 
 // The complete durable state of a database: the loaded snapshot and the journal.
 struct Durable {
-    DocumentSnapshot snapshot;
+    DocumentSnapshot snapshot; // Levels, StraightWalls, Doors and Windows
     std::vector<JournalTransaction> journal;
     std::int64_t user_version = 0;
     std::vector<std::string> user_tables;
@@ -217,6 +249,7 @@ bool SameJournal(const std::vector<JournalTransaction>& a,
 bool SameDurable(const Durable& a, const Durable& b) {
     return a.snapshot.levels == b.snapshot.levels &&
            a.snapshot.straight_walls == b.snapshot.straight_walls &&
+           a.snapshot.doors == b.snapshot.doors && a.snapshot.windows == b.snapshot.windows &&
            SameJournal(a.journal, b.journal) && a.user_version == b.user_version &&
            a.user_tables == b.user_tables;
 }
@@ -378,6 +411,37 @@ TEST_CASE("input validation rejects before any durable change and creates no fil
         bad_snapshots.push_back({"a wall that is its own host", s});
     }
 
+    {
+        DocumentSnapshot s = SnapshotHosted();
+        s.doors[0].width = 0.0;
+        bad_snapshots.push_back({"a Door with a non-positive width", s});
+    }
+    {
+        DocumentSnapshot s = SnapshotHosted();
+        s.windows[0].sill_height = -0.5;
+        bad_snapshots.push_back({"a Window with a negative sill height", s});
+    }
+    {
+        DocumentSnapshot s = SnapshotHosted();
+        s.doors[0].host_wall_id = Id(0x77);
+        bad_snapshots.push_back({"a Door hosted by a wall that is not in the snapshot", s});
+    }
+    {
+        DocumentSnapshot s = SnapshotHosted();
+        s.windows[0].host_wall_id = Id(0x10);
+        bad_snapshots.push_back({"a Window hosted by a Level", s});
+    }
+    {
+        DocumentSnapshot s = SnapshotHosted();
+        s.windows[0].id = s.doors[1].id; // one global ElementId namespace
+        bad_snapshots.push_back({"a Window that reuses a Door id", s});
+    }
+    {
+        DocumentSnapshot s = SnapshotHosted();
+        s.doors[0].id = s.straight_walls[0].id;
+        bad_snapshots.push_back({"a Door that reuses a wall id", s});
+    }
+
     for (const BadSnapshot& bad : bad_snapshots) {
         DYNAMIC_SECTION(bad.name << " (new file)") {
             const TempDatabasePath db_path;
@@ -443,15 +507,102 @@ TEST_CASE("input validation rejects before any durable change and creates no fil
     }
 }
 
+TEST_CASE("a hosted snapshot and its journal become visible together or not at all",
+          "[p1_vs2_t004][save_atomicity]") {
+    const TempDatabasePath db_path;
+    REQUIRE(
+        bim::persistence::SaveDocument(db_path.path(), SnapshotHosted(),
+                                       {MakeTransaction("hosted-1", "bim.document.add_door.v1"),
+                                        MakeTransaction("hosted-2", "bim.document.add_window.v1")})
+            .ok());
+    const Durable first = ReadDurable(db_path.path());
+    REQUIRE(first.snapshot.levels.size() == 2);
+    REQUIRE(first.snapshot.straight_walls.size() == 3);
+    REQUIRE(first.snapshot.doors == SnapshotHosted().doors);
+    REQUIRE(first.snapshot.windows == SnapshotHosted().windows);
+    REQUIRE(first.journal.size() == 2);
+
+    // A second save replaces every kind completely: no stale Door or Window row
+    // survives, and the journal is appended to, never rewritten.
+    REQUIRE(bim::persistence::SaveDocument(db_path.path(), SnapshotTwo(), {MakeTransaction("tx-3")})
+                .ok());
+    const Durable second = ReadDurable(db_path.path());
+    REQUIRE(second.snapshot.levels == SnapshotTwo().levels);
+    REQUIRE(second.snapshot.straight_walls == SnapshotTwo().straight_walls);
+    REQUIRE(second.snapshot.doors.empty());
+    REQUIRE(second.snapshot.windows.empty());
+    REQUIRE(second.journal.size() == 3);
+    REQUIRE(SameJournal(
+        std::vector<JournalTransaction>(second.journal.begin(), second.journal.begin() + 2),
+        first.journal));
+}
+
+TEST_CASE("a pending journal id that collides with history rolls a hosted save back completely",
+          "[p1_vs2_t004][save_atomicity]") {
+    const TempDatabasePath db_path;
+    REQUIRE(bim::persistence::SaveDocument(db_path.path(), SnapshotHosted(),
+                                           {MakeTransaction("hist-1"), MakeTransaction("hist-2")})
+                .ok());
+    const Durable before = ReadDurable(db_path.path());
+    REQUIRE_FALSE(before.snapshot.doors.empty());
+
+    // By the time the colliding transaction is reached the old hosted snapshot has
+    // been deleted, the whole new one (Levels, walls, Doors, Windows) inserted and
+    // the first pending transaction appended, all inside the one transaction.
+    DocumentSnapshot replacement = SnapshotHosted();
+    replacement.doors.pop_back();
+    replacement.windows.clear();
+    replacement.levels[0].elevation = 12.5;
+    const std::vector<JournalTransaction> pending = {MakeTransaction("fresh-1"),
+                                                     MakeTransaction("hist-2") /* collides */,
+                                                     MakeTransaction("fresh-2")};
+    REQUIRE_FALSE(bim::persistence::SaveDocument(db_path.path(), replacement, pending).ok());
+
+    const Durable after = ReadDurable(db_path.path());
+    REQUIRE(SameDurable(after, before));
+    REQUIRE(after.snapshot.doors == SnapshotHosted().doors);
+    REQUIRE(after.snapshot.windows == SnapshotHosted().windows);
+    for (const JournalTransaction& transaction : after.journal) {
+        REQUIRE(transaction.id != "fresh-1");
+        REQUIRE(transaction.id != "fresh-2");
+    }
+
+    // The same save without the collision then lands exactly once.
+    REQUIRE(bim::persistence::SaveDocument(db_path.path(), replacement,
+                                           {MakeTransaction("fresh-1"), MakeTransaction("fresh-2")})
+                .ok());
+    const Durable retried = ReadDurable(db_path.path());
+    REQUIRE(retried.snapshot.doors == replacement.doors);
+    REQUIRE(retried.snapshot.windows.empty());
+    REQUIRE(retried.snapshot.levels == replacement.levels);
+    REQUIRE(retried.journal.size() == 4);
+}
+
 TEST_CASE("the saved database does not depend on the input order", "[p1_t004][save_atomicity]") {
     const TempDatabasePath ordered;
     const TempDatabasePath shuffled;
     DocumentSnapshot reversed = SnapshotOne();
     std::reverse(reversed.levels.begin(), reversed.levels.end());
     std::reverse(reversed.straight_walls.begin(), reversed.straight_walls.end());
+    DocumentSnapshot hosted = SnapshotHosted();
+    DocumentSnapshot hosted_reversed = SnapshotHosted();
+    std::reverse(hosted_reversed.levels.begin(), hosted_reversed.levels.end());
+    std::reverse(hosted_reversed.straight_walls.begin(), hosted_reversed.straight_walls.end());
+    std::reverse(hosted_reversed.doors.begin(), hosted_reversed.doors.end());
 
     REQUIRE(bim::persistence::SaveDocument(ordered.path(), SnapshotOne(), {}).ok());
     REQUIRE(bim::persistence::SaveDocument(shuffled.path(), reversed, {}).ok());
+    {
+        const TempDatabasePath hosted_a;
+        const TempDatabasePath hosted_b;
+        REQUIRE(bim::persistence::SaveDocument(hosted_a.path(), hosted, {}).ok());
+        REQUIRE(bim::persistence::SaveDocument(hosted_b.path(), hosted_reversed, {}).ok());
+        const Durable x = ReadDurable(hosted_a.path());
+        const Durable y = ReadDurable(hosted_b.path());
+        REQUIRE(SameDurable(x, y));
+        REQUIRE(std::is_sorted(x.snapshot.doors.begin(), x.snapshot.doors.end(),
+                               [](const Door& l, const Door& r) { return l.id < r.id; }));
+    }
 
     const Durable a = ReadDurable(ordered.path());
     const Durable b = ReadDurable(shuffled.path());
@@ -487,18 +638,19 @@ TEST_CASE("saving into an incompatible database is refused and leaves it untouch
                 .ok());
         {
             SqliteConnection connection = OpenRaw(db_path.path());
-            REQUIRE(Exec(connection.handle(), "PRAGMA user_version = 3;").ok());
+            // Schema v3 is the current version; 4 is a newer, unsupported one.
+            REQUIRE(Exec(connection.handle(), "PRAGMA user_version = 4;").ok());
         }
         REQUIRE_FALSE(
             bim::persistence::SaveDocument(db_path.path(), SnapshotTwo(), {MakeTransaction("nope")})
                 .ok());
         {
             SqliteConnection connection = OpenRaw(db_path.path());
-            REQUIRE(ScalarInt64(connection.handle(), "PRAGMA user_version;") == 3);
+            REQUIRE(ScalarInt64(connection.handle(), "PRAGMA user_version;") == 4);
             REQUIRE(ScalarInt64(connection.handle(), "SELECT count(*) FROM levels;") == 2);
             REQUIRE(ScalarInt64(connection.handle(),
                                 "SELECT count(*) FROM journal_transactions;") == 1);
-            REQUIRE(Exec(connection.handle(), "PRAGMA user_version = 2;").ok());
+            REQUIRE(Exec(connection.handle(), "PRAGMA user_version = 3;").ok());
         }
         REQUIRE(ReadDurable(db_path.path()).snapshot.levels == SnapshotOne().levels);
     }
@@ -602,7 +754,7 @@ TEST_CASE("a Document save that fails against an existing durable file changes n
     RequireOk(document.UpdateLevelElevation(Id(0x11), 9.0));
     RequireOk(document.DeleteElement(Id(0x31)));
 
-    // Make the durable file refuse the save: a trigger is not part of schema v2,
+    // Make the durable file refuse the save: a trigger is not part of schema v3,
     // so validation rejects the database before the snapshot is touched.
     {
         SqliteConnection connection = OpenRaw(db_path.path());
@@ -628,4 +780,137 @@ TEST_CASE("a Document save that fails against an existing durable file changes n
         saved.journal));
     REQUIRE(after.snapshot.levels == document.ListLevels());
     REQUIRE(after.snapshot.straight_walls == document.ListStraightWalls());
+}
+
+// ----------------------------------------------------------------------------
+// P1-VS2-T004: Document level, hosted elements
+// ----------------------------------------------------------------------------
+
+namespace {
+
+// BuildSmallDocument() (4 mutations) plus one Door and one Window on the first
+// wall: 6 mutations. Wall 0x30 runs (0,0)-(4,1) (length ~4.12, height 3.0).
+Document BuildSmallHostedDocument() {
+    Document document = BuildSmallDocument();
+    RequireOk(document.AddDoor(Door{
+        .id = Id(0x51), .host_wall_id = Id(0x30), .center_u = 2.0, .width = 0.9, .height = 2.1}));
+    RequireOk(document.AddWindow(Window{.id = Id(0x61),
+                                        .host_wall_id = Id(0x30),
+                                        .center_u = 3.3,
+                                        .width = 0.8,
+                                        .height = 1.0,
+                                        .sill_height = 0.9}));
+    return document;
+}
+
+// Makes the NEXT insert into journal_entries fail with a full-database error while
+// every other statement keeps working. The AUTOINCREMENT counter lives in
+// SQLite's own sqlite_sequence table, which the schema validation never inspects,
+// so the file stays a valid schema-v3 document and the save only fails when the
+// first pending journal record is appended - after the whole new snapshot was
+// already written inside the save transaction.
+void InstallJournalWriteObstacle(const std::filesystem::path& path) {
+    SqliteConnection connection = OpenRaw(path);
+    REQUIRE(Exec(connection.handle(),
+                 "UPDATE sqlite_sequence SET seq = 9223372036854775807 WHERE name = "
+                 "'journal_entries';")
+                .ok());
+}
+
+void RemoveJournalWriteObstacle(const std::filesystem::path& path) {
+    SqliteConnection connection = OpenRaw(path);
+    REQUIRE(Exec(connection.handle(),
+                 "UPDATE sqlite_sequence SET seq = (SELECT max(sequence) FROM journal_entries) "
+                 "WHERE name = 'journal_entries';")
+                .ok());
+}
+
+} // namespace
+
+TEST_CASE("a durable write failure after the hosted snapshot was written leaves nothing partial",
+          "[p1_vs2_t004][save_atomicity]") {
+    const TempDatabasePath db_path;
+    Document document = BuildSmallHostedDocument();
+    REQUIRE(document.Save(db_path.path()).ok());
+    const Durable saved = ReadDurable(db_path.path());
+    REQUIRE(saved.journal.size() == 6);
+    REQUIRE(saved.snapshot.doors.size() == 1);
+    REQUIRE(saved.snapshot.windows.size() == 1);
+
+    // Pending hosted edits of every flavour: a Door update, a Window delete and a
+    // new Window.
+    RequireOk(document.UpdateDoor(Door{
+        .id = Id(0x51), .host_wall_id = Id(0x30), .center_u = 1.8, .width = 0.9, .height = 2.1}));
+    RequireOk(document.DeleteElement(Id(0x61)));
+    RequireOk(document.AddWindow(Window{.id = Id(0x62),
+                                        .host_wall_id = Id(0x31),
+                                        .center_u = 3.0,
+                                        .width = 1.0,
+                                        .height = 1.0,
+                                        .sill_height = 0.8}));
+    const std::vector<Level> levels_before = document.ListLevels();
+    const std::vector<StraightWall> walls_before = document.ListStraightWalls();
+    const std::vector<Door> doors_before = document.ListDoors();
+    const std::vector<Window> windows_before = document.ListWindows();
+
+    InstallJournalWriteObstacle(db_path.path());
+    {
+        const Durable obstructed = ReadDurable(db_path.path());
+        REQUIRE(SameDurable(obstructed, saved)); // the obstacle is invisible to the store
+    }
+    const DocumentLifecycleResult failed = document.Save(db_path.path());
+    REQUIRE_FALSE(failed.ok());
+    REQUIRE(failed.code == DocumentLifecycleResultCode::PersistenceFailure);
+
+    // No partial hosted snapshot and no partial journal: the previous durable state
+    // - Levels, walls, the old Door and Window, six journal transactions - is exact.
+    REQUIRE(SameDurable(ReadDurable(db_path.path()), saved));
+
+    // The in-memory document is untouched.
+    REQUIRE(document.ListLevels() == levels_before);
+    REQUIRE(document.ListStraightWalls() == walls_before);
+    REQUIRE(document.ListDoors() == doors_before);
+    REQUIRE(document.ListWindows() == windows_before);
+
+    // Once the obstacle is removed the SAME document saves: the complete hosted
+    // snapshot and all three pending transactions land together, once.
+    RemoveJournalWriteObstacle(db_path.path());
+    REQUIRE(document.Save(db_path.path()).ok());
+    const Durable after = ReadDurable(db_path.path());
+    REQUIRE(after.journal.size() == 9);
+    REQUIRE(SameJournal(
+        std::vector<JournalTransaction>(after.journal.begin(), after.journal.begin() + 6),
+        saved.journal));
+    REQUIRE(after.journal[6].records[0].kind == "bim.document.update_door.v1");
+    REQUIRE(after.journal[7].records[0].kind == "bim.document.delete_element.v1");
+    REQUIRE(after.journal[8].records[0].kind == "bim.document.add_window.v1");
+    REQUIRE(after.snapshot.levels == levels_before);
+    REQUIRE(after.snapshot.straight_walls == walls_before);
+    REQUIRE(after.snapshot.doors == doors_before);
+    REQUIRE(after.snapshot.windows == windows_before);
+
+    // A further save has nothing pending: no journal growth.
+    REQUIRE(document.Save(db_path.path()).ok());
+    REQUIRE(ReadDurable(db_path.path()).journal.size() == 9);
+}
+
+TEST_CASE("a failed hosted first save to a new file leaves no partial document",
+          "[p1_vs2_t004][save_atomicity]") {
+    // Nothing to roll back to: a path that cannot be created.
+    Document document = BuildSmallHostedDocument();
+    const std::vector<Door> doors_before = document.ListDoors();
+    const std::filesystem::path unwritable =
+        std::filesystem::temp_directory_path() / "bim_p1_vs2_t004_missing_dir_atomicity" / "d.db";
+    const DocumentLifecycleResult result = document.Save(unwritable);
+    REQUIRE_FALSE(result.ok());
+    REQUIRE(result.code == DocumentLifecycleResultCode::PersistenceFailure);
+    REQUIRE_FALSE(std::filesystem::exists(unwritable));
+    REQUIRE(document.ListDoors() == doors_before);
+
+    // The six pending transactions survived the failed save and land together.
+    const TempDatabasePath db_path;
+    REQUIRE(document.Save(db_path.path()).ok());
+    const Durable durable = ReadDurable(db_path.path());
+    REQUIRE(durable.journal.size() == 6);
+    REQUIRE(durable.snapshot.doors == doors_before);
 }

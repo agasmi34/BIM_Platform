@@ -24,11 +24,7 @@ namespace {
 // the recorded text against these constants after whitespace removal and
 // upper-casing, so a table that was altered, re-created differently or
 // hand-written to look similar is rejected rather than trusted.
-constexpr std::string_view kCreateDocumentMetadata =
-    "CREATE TABLE document_metadata ("
-    "singleton INTEGER PRIMARY KEY CHECK (singleton = 1), "
-    "format_tag TEXT NOT NULL"
-    ")";
+constexpr std::string_view kCreateDocumentMetadata = kSchemaV2CreateDocumentMetadata;
 
 constexpr std::string_view kCreateElements =
     "CREATE TABLE elements ("
@@ -36,27 +32,9 @@ constexpr std::string_view kCreateElements =
     "element_type INTEGER NOT NULL CHECK (element_type IN (1, 2))"
     ")";
 
-constexpr std::string_view kCreateLevels =
-    "CREATE TABLE levels ("
-    "element_id TEXT PRIMARY KEY NOT NULL, "
-    "elevation REAL NOT NULL, "
-    "FOREIGN KEY (element_id) REFERENCES elements(element_id) ON DELETE CASCADE"
-    ")";
+constexpr std::string_view kCreateLevels = kSchemaV2CreateLevels;
 
-constexpr std::string_view kCreateStraightWalls =
-    "CREATE TABLE straight_walls ("
-    "element_id TEXT PRIMARY KEY NOT NULL, "
-    "level_id TEXT NOT NULL, "
-    "start_x REAL NOT NULL, "
-    "start_y REAL NOT NULL, "
-    "end_x REAL NOT NULL, "
-    "end_y REAL NOT NULL, "
-    "thickness REAL NOT NULL, "
-    "base_offset REAL NOT NULL, "
-    "height REAL NOT NULL, "
-    "FOREIGN KEY (element_id) REFERENCES elements(element_id) ON DELETE CASCADE, "
-    "FOREIGN KEY (level_id) REFERENCES levels(element_id) ON DELETE RESTRICT"
-    ")";
+constexpr std::string_view kCreateStraightWalls = kSchemaV2CreateStraightWalls;
 
 struct ExpectedTable {
     std::string_view name;
@@ -271,10 +249,7 @@ std::string NormalizeSql(std::string_view sql) {
 // creates the BIM tables, inserts the metadata row, validates the complete
 // result and sets user_version = 2. The caller owns BEGIN/COMMIT/ROLLBACK.
 [[nodiscard]] bim::foundation::Status FinishSchemaV2InTransaction(sqlite3* db) {
-    bim::foundation::Status status = CreateBimTables(db);
-    if (status.ok()) {
-        status = InsertMetadataRow(db);
-    }
+    bim::foundation::Status status = CreateSchemaV2BimTables(db);
     if (status.ok()) {
         status = ValidateSchemaV2(db);
     }
@@ -308,6 +283,14 @@ template <typename Body>
 }
 
 } // namespace
+
+bim::foundation::Status CreateSchemaV2BimTables(sqlite3* db) {
+    bim::foundation::Status status = CreateBimTables(db);
+    if (!status.ok()) {
+        return status;
+    }
+    return InsertMetadataRow(db);
+}
 
 bim::foundation::Status ValidateSchemaV2(sqlite3* db) {
     bim::foundation::Status status = ValidateSchemaV1(db);

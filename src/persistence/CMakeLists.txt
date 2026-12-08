@@ -36,6 +36,7 @@ add_library(bim_persistence STATIC
     src/detail/sqlite_statement.cpp
     src/detail/schema_v1.cpp
     src/detail/schema_v2.cpp
+    src/detail/schema_v3.cpp
     src/detail/journal_store.cpp
 )
 add_library(bim::persistence ALIAS bim_persistence)

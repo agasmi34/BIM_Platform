@@ -62,10 +62,16 @@
 // is then re-evaluated. Hosting rules (strict fit, strict separation) are exact
 // comparisons with no tolerance and are checked on the staged copy before any
 // staged value is replaced; a wall edit revalidates every hosted child, so an
-// invalid hosted result can never be published. Hosted mutations do not prepare
-// journal transactions: the journal contract is the five frozen P1-T004 kinds,
-// and hosted journaling belongs to the persistence schema task. Save refuses a
-// document that holds a Door or Window instead of silently omitting it.
+// invalid hosted result can never be published.
+//
+// P1-VS2-T004 (Persistence Schema v3) persists the hosted state: Save writes
+// Levels, StraightWalls, Doors and Windows in one atomic step, and Open rebuilds
+// them in that order through the same staged primitives (identity, host
+// existence and kind, strict fit, conflict, graph edge, recompute). Every
+// successful hosted mutation prepares exactly one pending journal transaction
+// with one record, like the five frozen P1-T004 mutations; the four hosted
+// kinds are appended below and a Door / Window delete uses the existing
+// delete_element kind.
 
 namespace bim::document {
 
@@ -397,13 +403,19 @@ RevalidateHostedOn(const detail::State& state, const ElementId& wall_id, const S
 }
 
 // The five frozen P1-T004 journal record kinds (Architecture Gate
-// BIM-AG-P1-T004 section 12), one per production mutation.
+// BIM-AG-P1-T004 section 12), one per production mutation, plus the four hosted
+// kinds P1-VS2-T004 appends. Deleting a Door or Window uses the existing
+// delete_element kind.
 constexpr std::string_view kJournalKindAddLevel = "bim.document.add_level.v1";
 constexpr std::string_view kJournalKindUpdateLevelElevation =
     "bim.document.update_level_elevation.v1";
 constexpr std::string_view kJournalKindAddStraightWall = "bim.document.add_straight_wall.v1";
 constexpr std::string_view kJournalKindUpdateStraightWall = "bim.document.update_straight_wall.v1";
 constexpr std::string_view kJournalKindDeleteElement = "bim.document.delete_element.v1";
+constexpr std::string_view kJournalKindAddDoor = "bim.document.add_door.v1";
+constexpr std::string_view kJournalKindUpdateDoor = "bim.document.update_door.v1";
+constexpr std::string_view kJournalKindAddWindow = "bim.document.add_window.v1";
+constexpr std::string_view kJournalKindUpdateWindow = "bim.document.update_window.v1";
 
 // Prepares the one pending journal transaction of a successful mutation on the
 // staged state: a single record of `kind` whose payload is exactly the 16 bytes
@@ -960,9 +972,7 @@ template <typename Mutation>
         if (!InvariantsHold(*staged)) {
             return Fail(DocumentResultCode::InternalFailure);
         }
-        // An empty kind means the mutation prepares no journal transaction
-        // (hosted openings, whose journaling is a later persistence task).
-        if (!journal_kind.empty() && !AppendPendingJournal(*staged, journal_kind, target)) {
+        if (!AppendPendingJournal(*staged, journal_kind, target)) {
             return Fail(DocumentResultCode::InternalFailure);
         }
         live = std::move(staged);
@@ -1058,30 +1068,28 @@ DocumentResult Document::UpdateStraightWall(const StraightWall& wall) noexcept {
 }
 
 DocumentResult Document::AddDoor(const Door& door) noexcept {
-    return RunStaged(state_, std::string_view{}, door.id,
+    return RunStaged(state_, kJournalKindAddDoor, door.id,
                      [&door](detail::State& staged) { return AddHostedStaged(staged, door); });
 }
 
 DocumentResult Document::AddWindow(const Window& window) noexcept {
-    return RunStaged(state_, std::string_view{}, window.id,
+    return RunStaged(state_, kJournalKindAddWindow, window.id,
                      [&window](detail::State& staged) { return AddHostedStaged(staged, window); });
 }
 
 DocumentResult Document::UpdateDoor(const Door& door) noexcept {
-    return RunStaged(state_, std::string_view{}, door.id,
+    return RunStaged(state_, kJournalKindUpdateDoor, door.id,
                      [&door](detail::State& staged) { return UpdateHostedStaged(staged, door); });
 }
 
 DocumentResult Document::UpdateWindow(const Window& window) noexcept {
-    return RunStaged(state_, std::string_view{}, window.id, [&window](detail::State& staged) {
+    return RunStaged(state_, kJournalKindUpdateWindow, window.id, [&window](detail::State& staged) {
         return UpdateHostedStaged(staged, window);
     });
 }
 
 DocumentResult Document::DeleteElement(const ElementId& id) noexcept {
-    // Deleting a hosted opening prepares no journal transaction, like adding it.
-    const bool hosted = state_ && (state_->doors.contains(id) || state_->windows.contains(id));
-    return RunStaged(state_, hosted ? std::string_view{} : kJournalKindDeleteElement, id,
+    return RunStaged(state_, kJournalKindDeleteElement, id,
                      [&id](detail::State& staged) { return DeleteElementStaged(staged, id); });
 }
 
@@ -1200,8 +1208,9 @@ LifecycleFail(DocumentLifecycleResultCode code) noexcept {
 
 // Maps the outcome of one reconstruction step of Open to the lifecycle
 // contract. A reconstruction step that rejects the loaded content on a document
-// rule (invalid value, duplicate id, missing host Level) means the stored file
-// is not a valid document, which is a persistence failure; the runtime-capacity
+// rule (invalid value, duplicate id, missing host Level or host wall, an opening
+// that does not strictly fit its host or conflicts with another) means the stored
+// file is not a valid document, which is a persistence failure; the runtime-capacity
 // and derived-geometry/recompute outcomes keep their own lifecycle codes; any
 // remaining private-runtime outcome is an internal failure.
 [[nodiscard]] constexpr DocumentLifecycleResult
@@ -1214,6 +1223,8 @@ TranslateReconstruction(DocumentResultCode code) noexcept {
         case DocumentResultCode::LevelNotFound:
         case DocumentResultCode::ElementNotFound:
         case DocumentResultCode::ElementKindMismatch:
+        case DocumentResultCode::HostedOpeningOutOfBounds:
+        case DocumentResultCode::HostedOpeningConflict:
             return LifecycleFail(DocumentLifecycleResultCode::PersistenceFailure);
         case DocumentResultCode::NodeIdExhausted:
             return LifecycleFail(DocumentLifecycleResultCode::RuntimeCapacityExhausted);
@@ -1225,8 +1236,6 @@ TranslateReconstruction(DocumentResultCode code) noexcept {
         case DocumentResultCode::GraphRejected:
         case DocumentResultCode::InternalFailure:
         case DocumentResultCode::ElementHasDependents:
-        case DocumentResultCode::HostedOpeningOutOfBounds:
-        case DocumentResultCode::HostedOpeningConflict:
             return LifecycleFail(DocumentLifecycleResultCode::InternalFailure);
     }
     return LifecycleFail(DocumentLifecycleResultCode::InternalFailure);
@@ -1236,13 +1245,6 @@ TranslateReconstruction(DocumentResultCode code) noexcept {
 
 DocumentLifecycleResult Document::Save(const std::filesystem::path& path) noexcept {
     try {
-        // Hosted openings have no persisted representation yet. Writing the
-        // Level / StraightWall state alone would silently drop them, so a document
-        // that holds any Door or Window fails closed before anything is written
-        // and before the pending journal is touched.
-        if (state_ && (!state_->doors.empty() || !state_->windows.empty())) {
-            return LifecycleFail(DocumentLifecycleResultCode::PersistenceFailure);
-        }
         bim::persistence::DocumentSnapshot snapshot;
         const std::vector<bim::transactions::JournalTransaction> no_pending_journal;
         if (state_) {
@@ -1253,6 +1255,14 @@ DocumentLifecycleResult Document::Save(const std::filesystem::path& path) noexce
             snapshot.straight_walls.reserve(state_->walls.size());
             for (const auto& entry : state_->walls) {
                 snapshot.straight_walls.push_back(entry.second);
+            }
+            snapshot.doors.reserve(state_->doors.size());
+            for (const auto& entry : state_->doors) {
+                snapshot.doors.push_back(entry.second);
+            }
+            snapshot.windows.reserve(state_->windows.size());
+            for (const auto& entry : state_->windows) {
+                snapshot.windows.push_back(entry.second);
             }
         }
         const std::vector<bim::transactions::JournalTransaction>& pending_journal =
@@ -1283,8 +1293,9 @@ DocumentLifecycleResult Document::Open(const std::filesystem::path& path,
         }
 
         // Rebuild on the side with the staged domain primitives: Levels first
-        // (a wall needs its hosting Level), then StraightWalls, each in
-        // ElementId ascending order as LoadDocument returns them. These
+        // (a wall needs its hosting Level), then StraightWalls, then Doors, then
+        // Windows (an opening needs its host wall), each in ElementId ascending
+        // order as LoadDocument returns them. These
         // primitives allocate fresh runtime node identities from the normal
         // allocator start, register the Level -> StraightWall dependencies and
         // regenerate every wall's derived geometry. They are NOT the RunStaged
@@ -1301,6 +1312,20 @@ DocumentLifecycleResult Document::Open(const std::filesystem::path& path,
         for (const StraightWall& wall : snapshot.straight_walls) {
             const DocumentLifecycleResult step =
                 TranslateReconstruction(AddStraightWallStaged(*rebuilt, wall).code);
+            if (!step.ok()) {
+                return step;
+            }
+        }
+        for (const Door& door : snapshot.doors) {
+            const DocumentLifecycleResult step =
+                TranslateReconstruction(AddHostedStaged(*rebuilt, door).code);
+            if (!step.ok()) {
+                return step;
+            }
+        }
+        for (const Window& window : snapshot.windows) {
+            const DocumentLifecycleResult step =
+                TranslateReconstruction(AddHostedStaged(*rebuilt, window).code);
             if (!step.ok()) {
                 return step;
             }

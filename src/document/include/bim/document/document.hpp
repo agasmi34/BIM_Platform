@@ -48,7 +48,8 @@
 // BIM-AG-P1-T004 sections 10-13). Their outcome is a separate result contract,
 // DocumentLifecycleResult, so DocumentResultCode - the contract every mutation
 // and every command maps - is not extended and the command layer is untouched.
-// Save writes the authoritative Level / StraightWall state and the document's
+// Save writes the authoritative Level / StraightWall (and, since P1-VS2-T004,
+// Door / Window) state and the document's
 // pending transaction journal in one atomic durable step; Open rebuilds a
 // complete, ready document (fresh private runtime identities, rebuilt
 // dependencies, regenerated derived geometry) from a durable file and publishes
@@ -71,9 +72,12 @@
 // wall extrusion, and no opening geometry type appears in this header. Neither
 // the runtime graph nor any runtime identity is exposed.
 //
-// Until the persistence schema learns about hosted elements (a later task), Save
-// of a document that holds any Door or Window fails closed with
-// PersistenceFailure instead of silently omitting them.
+// P1-VS2-T004 (Persistence Schema v3) completes the lifecycle for hosted
+// elements: Save persists Levels, StraightWalls, Doors and Windows, and Open
+// rebuilds all four kinds in that order through the same staged rules as the
+// live mutations. Every successful Door or Window mutation now prepares exactly
+// one pending journal transaction, like the five frozen P1-T004 mutations. No
+// public signature changed.
 
 namespace bim::document {
 
@@ -255,12 +259,10 @@ public:
     [[nodiscard]] std::vector<bim::model::Window> ListWindows() const;
 
     // Durably saves the document to `path`. One atomic step persists the
-    // complete authoritative Level / StraightWall state and every pending
-    // journal record of the mutations made since the last successful save (or
-    // since the document was opened); previously saved journal history is kept.
-    // A document that holds any Door or Window cannot be saved yet: it fails
-    // closed with PersistenceFailure and nothing is written, so hosted elements
-    // are never silently dropped from a saved file.
+    // complete authoritative Level / StraightWall / Door / Window state and
+    // every pending journal record of the mutations made since the last
+    // successful save (or since the document was opened); previously saved
+    // journal history is kept.
     // A missing file is created. An unchanged document saves its state again and
     // adds no journal record, because there is nothing pending.
     //
@@ -273,9 +275,10 @@ public:
 
     // Replaces `out_document` with the document stored at `path`. The stored
     // authoritative state is loaded and validated, and a complete document is
-    // built from it on the side: Levels first, then StraightWalls, each in
-    // ElementId order, with fresh private runtime identities, rebuilt
-    // Level -> StraightWall dependencies and regenerated derived geometry.
+    // built from it on the side: Levels first, then StraightWalls, then Doors,
+    // then Windows, each in ElementId order, with fresh private runtime
+    // identities, rebuilt Level -> StraightWall and hosted -> StraightWall
+    // dependencies and regenerated derived geometry.
     // Runtime identities are not persisted and are not expected to match those
     // of the document that was saved. Opening creates no journal record and
     // leaves the pending journal empty. `out_document` is changed only when

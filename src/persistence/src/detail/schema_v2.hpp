@@ -28,6 +28,38 @@ inline constexpr std::string_view kDocumentFormatTag = "bim.document";
 inline constexpr std::int64_t kElementTypeLevel = 1;
 inline constexpr std::int64_t kElementTypeStraightWall = 2;
 
+// The frozen schema-v2 DDL of the three BIM tables that schema v3 carries over
+// byte-for-byte (P1-VS2-T004). The constants carry no trailing semicolon because
+// SQLite records a table's CREATE text without one. They are shared, not
+// copied, so schema v3 can never drift from the frozen v2 text.
+inline constexpr std::string_view kSchemaV2CreateDocumentMetadata =
+    "CREATE TABLE document_metadata ("
+    "singleton INTEGER PRIMARY KEY CHECK (singleton = 1), "
+    "format_tag TEXT NOT NULL"
+    ")";
+
+inline constexpr std::string_view kSchemaV2CreateLevels =
+    "CREATE TABLE levels ("
+    "element_id TEXT PRIMARY KEY NOT NULL, "
+    "elevation REAL NOT NULL, "
+    "FOREIGN KEY (element_id) REFERENCES elements(element_id) ON DELETE CASCADE"
+    ")";
+
+inline constexpr std::string_view kSchemaV2CreateStraightWalls =
+    "CREATE TABLE straight_walls ("
+    "element_id TEXT PRIMARY KEY NOT NULL, "
+    "level_id TEXT NOT NULL, "
+    "start_x REAL NOT NULL, "
+    "start_y REAL NOT NULL, "
+    "end_x REAL NOT NULL, "
+    "end_y REAL NOT NULL, "
+    "thickness REAL NOT NULL, "
+    "base_offset REAL NOT NULL, "
+    "height REAL NOT NULL, "
+    "FOREIGN KEY (element_id) REFERENCES elements(element_id) ON DELETE CASCADE, "
+    "FOREIGN KEY (level_id) REFERENCES levels(element_id) ON DELETE RESTRICT"
+    ")";
+
 // Opens a local file-backed database at `path` (frozen file runtime policy via
 // SqliteConnection::OpenFileWithPolicy), then applies the frozen schema-v2
 // authority rule:
@@ -71,5 +103,15 @@ inline constexpr std::int64_t kElementTypeStraightWall = 2;
 // exactly as they were. Because v1 held no BIM state, the migrated BIM snapshot
 // is empty: nothing is inferred from journal payloads.
 [[nodiscard]] bim::foundation::Status MigrateSchemaV1ToV2(sqlite3* db);
+
+// P1-VS2-T004 reuse primitive: executes only the four frozen schema-v2 BIM
+// CREATE TABLE statements (document_metadata, elements, levels, straight_walls)
+// and inserts the single document_metadata row on `db`. It opens no
+// transaction, issues no COMMIT or ROLLBACK, sets no PRAGMA user_version and
+// validates nothing: the caller owns the surrounding transaction and the
+// version bump. The schema-v2 bootstrap and 1 -> 2 migration are built on it
+// unchanged in behavior; the schema-v3 bootstrap and 1 -> 3 migration use it so
+// the v2 BIM tables never become a committed intermediate state.
+[[nodiscard]] bim::foundation::Status CreateSchemaV2BimTables(sqlite3* db);
 
 } // namespace bim::persistence::detail

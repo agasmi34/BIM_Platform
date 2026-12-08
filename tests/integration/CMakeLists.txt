@@ -670,6 +670,26 @@ target_compile_features(integration_p1_t004_schema_v2 PRIVATE cxx_std_20)
 bim_apply_warnings(integration_p1_t004_schema_v2)
 add_test(NAME integration_p1_t004_schema_v2 COMMAND integration_p1_t004_schema_v2)
 
+# P1-VS2-T004 Persistence Schema v3: schema authority, bootstrap, migration,
+# complete-v3 validation and the document-store save / load proof for hosted
+# Doors and Windows. Like the P1-T004 schema-v2 test it reaches the private
+# persistence detail headers by file-relative include, and links the same
+# project libraries and Catch2 (no document, no SQLite target of its own).
+add_executable(integration_p1_vs2_t004_schema_v3
+    integration_p1_vs2_t004_schema_v3.cpp
+)
+target_link_libraries(integration_p1_vs2_t004_schema_v3
+    PRIVATE
+        bim::persistence
+        bim::transactions
+        bim::model
+        bim::foundation
+        Catch2::Catch2WithMain
+)
+target_compile_features(integration_p1_vs2_t004_schema_v3 PRIVATE cxx_std_20)
+bim_apply_warnings(integration_p1_vs2_t004_schema_v3)
+add_test(NAME integration_p1_vs2_t004_schema_v3 COMMAND integration_p1_vs2_t004_schema_v3)
+
 add_executable(integration_p1_t004_save_reopen
     integration_p1_t004_save_reopen.cpp
 )

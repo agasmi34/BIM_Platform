@@ -455,9 +455,17 @@ TEST_CASE("Level and StraightWall runtime behaviour is unchanged",
     REQUIRE(document.DeleteElement(kLevel).ok());
 }
 
-// ---- persistence safety -------------------------------------------------------------
+// ---- persistence (P1-VS2-T004: schema v3 persists the hosted state) ------------------
+//
+// P1-VS2-T002 made Save of a document holding a Door or Window fail closed with
+// PersistenceFailure, because the persistence schema could not store hosted
+// elements yet and a silent omission would have lost them. P1-VS2-T004 (schema v3)
+// stores them, so that refusal is retired: the hosted runtime behavior proved in
+// the rest of this file is unchanged (none of those tests was weakened), and the
+// cases below now prove the replacement behavior - a hosted document saves, a
+// reopened document is equal to it, and the hosted rules still hold after a reopen.
 
-TEST_CASE("Save of a document holding a Door fails closed with PersistenceFailure",
+TEST_CASE("Save of a document holding a Door persists it and Open restores it",
           "[integration][document][p1-vs2-t002][persistence]") {
     const TempDatabasePath db;
     Document document = MakeDocument();
@@ -465,24 +473,40 @@ TEST_CASE("Save of a document holding a Door fails closed with PersistenceFailur
     const Observed before = Observe(document);
 
     const DocumentLifecycleResult result = document.Save(db.path());
-    CHECK(result.code == DocumentLifecycleResultCode::PersistenceFailure);
-    // Nothing was written, and the document is untouched.
-    CHECK_FALSE(std::filesystem::exists(db.path()));
+    CHECK(result.code == DocumentLifecycleResultCode::Ok);
+    CHECK(std::filesystem::exists(db.path()));
+    // Saving changes nothing about the document.
     CHECK(SameObserved(Observe(document), before));
-    // Failing again fails the same way (the pending journal was not consumed).
-    CHECK(document.Save(db.path()).code == DocumentLifecycleResultCode::PersistenceFailure);
+
+    Document reopened;
+    REQUIRE(Document::Open(db.path(), reopened).ok());
+    CHECK(SameObserved(Observe(reopened), before));
+    REQUIRE(reopened.ListDoors().size() == 1);
+    CHECK(reopened.FindDoor(Id(0x20)) == document.FindDoor(Id(0x20)));
+    CHECK(reopened.ListWindows().empty());
+    // Saving again is stable.
+    CHECK(document.Save(db.path()).code == DocumentLifecycleResultCode::Ok);
 }
 
-TEST_CASE("Save of a document holding a Window fails closed with PersistenceFailure",
+TEST_CASE("Save of a document holding a Window persists it and Open restores it",
           "[integration][document][p1-vs2-t002][persistence]") {
     const TempDatabasePath db;
     Document document = MakeDocument();
     REQUIRE(document.AddWindow(MakeWindow(0x30, 6.0)).ok());
-    CHECK(document.Save(db.path()).code == DocumentLifecycleResultCode::PersistenceFailure);
-    CHECK_FALSE(std::filesystem::exists(db.path()));
+    const Observed before = Observe(document);
+
+    CHECK(document.Save(db.path()).code == DocumentLifecycleResultCode::Ok);
+    CHECK(std::filesystem::exists(db.path()));
+
+    Document reopened;
+    REQUIRE(Document::Open(db.path(), reopened).ok());
+    CHECK(SameObserved(Observe(reopened), before));
+    REQUIRE(reopened.ListWindows().size() == 1);
+    CHECK(reopened.FindWindow(Id(0x30)) == document.FindWindow(Id(0x30)));
+    CHECK(reopened.ListDoors().empty());
 }
 
-TEST_CASE("a failed hosted Save never damages an existing durable file",
+TEST_CASE("a hosted Save replaces the durable state and a failed one never damages it",
           "[integration][document][p1-vs2-t002][persistence]") {
     const TempDatabasePath db;
     Document document = MakeDocument();
@@ -490,13 +514,28 @@ TEST_CASE("a failed hosted Save never damages an existing durable file",
     const Observed saved = Observe(document);
 
     REQUIRE(document.AddDoor(MakeDoor(0x20, 2.0)).ok());
-    CHECK(document.Save(db.path()).code == DocumentLifecycleResultCode::PersistenceFailure);
+    const Observed with_door = Observe(document);
 
-    // The previous durable content is intact: it reopens to exactly the saved state.
+    // A Save that cannot happen (its parent directory does not exist) fails closed
+    // and the previous durable content is intact: it still reopens to the first state.
+    const std::filesystem::path unwritable =
+        std::filesystem::temp_directory_path() / "bim_p1_vs2_t004_t002_no_such_directory" / "d.db";
+    CHECK(document.Save(unwritable).code == DocumentLifecycleResultCode::PersistenceFailure);
+    CHECK_FALSE(std::filesystem::exists(unwritable));
+    {
+        Document reopened;
+        REQUIRE(Document::Open(db.path(), reopened).ok());
+        CHECK(SameObserved(Observe(reopened), saved));
+        CHECK(reopened.ListDoors().empty());
+    }
+
+    // The same document then saves over the file and the durable state is replaced
+    // by the complete new one.
+    CHECK(document.Save(db.path()).code == DocumentLifecycleResultCode::Ok);
     Document reopened;
     REQUIRE(Document::Open(db.path(), reopened).ok());
-    CHECK(SameObserved(Observe(reopened), saved));
-    CHECK(reopened.ListDoors().empty());
+    CHECK(SameObserved(Observe(reopened), with_door));
+    CHECK(reopened.ListDoors().size() == 1);
 }
 
 TEST_CASE("Level and StraightWall only Save and Open remain functional",
@@ -509,12 +548,56 @@ TEST_CASE("Level and StraightWall only Save and Open remain functional",
     Document reopened;
     REQUIRE(Document::Open(db.path(), reopened).ok());
     CHECK(SameObserved(Observe(reopened), before));
+    CHECK(reopened.ListDoors().empty());
+    CHECK(reopened.ListWindows().empty());
 
-    // A reopened document accepts hosted mutations with the usual rules.
+    // A reopened document accepts hosted mutations with the usual rules, and the
+    // hosted result now saves and reopens too.
     REQUIRE(reopened.AddDoor(MakeDoor(0x20, 2.0)).ok());
     RequireNoMutation(reopened, DocumentResultCode::HostedOpeningOutOfBounds,
                       [](Document& d) { return d.AddWindow(MakeWindow(0x30, 0.5)); });
-    CHECK(reopened.Save(db.path()).code == DocumentLifecycleResultCode::PersistenceFailure);
+    const Observed hosted = Observe(reopened);
+    CHECK(reopened.Save(db.path()).code == DocumentLifecycleResultCode::Ok);
+
+    Document again;
+    REQUIRE(Document::Open(db.path(), again).ok());
+    CHECK(SameObserved(Observe(again), hosted));
+    // The relationships were rebuilt: the host wall is still protected.
+    RequireNoMutation(again, DocumentResultCode::ElementHasDependents,
+                      [](Document& d) { return d.DeleteElement(kWall); });
+}
+
+TEST_CASE("a reopened hosted document keeps the runtime hosting rules",
+          "[integration][document][p1-vs2-t002][persistence][regression]") {
+    const TempDatabasePath db;
+    {
+        Document document = MakeDocument();
+        REQUIRE(document.AddDoor(MakeDoor(0x20, 2.0)).ok());
+        REQUIRE(document.AddWindow(MakeWindow(0x30, 6.0)).ok());
+        REQUIRE(document.AddWindow(MakeWindow(0x31, 3.5, 1.0, 1.0, 1.0, kOtherWall)).ok());
+        REQUIRE(document.Save(db.path()).ok());
+    }
+    Document document;
+    REQUIRE(Document::Open(db.path(), document).ok());
+    REQUIRE(document.ListDoors().size() == 1);
+    REQUIRE(document.ListWindows().size() == 2);
+
+    // Strict separation and strict fit hold against the reopened openings.
+    RequireNoMutation(document, DocumentResultCode::HostedOpeningConflict,
+                      [](Document& d) { return d.AddDoor(MakeDoor(0x21, 2.5)); });
+    RequireNoMutation(document, DocumentResultCode::HostedOpeningOutOfBounds,
+                      [](Document& d) { return d.AddDoor(MakeDoor(0x21, 9.8)); });
+    // A wall edit revalidates the reopened children.
+    RequireNoMutation(document, DocumentResultCode::HostedOpeningOutOfBounds, [](Document& d) {
+        return d.UpdateStraightWall(MakeWall(kWall, {0.0, 0.0}, {5.0, 0.0}));
+    });
+    // Updates and deletes work, and the order of deletion respects the dependencies.
+    REQUIRE(document.UpdateDoor(MakeDoor(0x20, 2.25)).ok());
+    CHECK(document.FindDoor(Id(0x20))->center_u == 2.25);
+    RequireNoMutation(document, DocumentResultCode::ElementHasDependents,
+                      [](Document& d) { return d.DeleteElement(kOtherWall); });
+    REQUIRE(document.DeleteElement(Id(0x31)).ok());
+    REQUIRE(document.DeleteElement(kOtherWall).ok());
 }
 
 TEST_CASE("a document whose hosted elements were all deleted saves like any other",

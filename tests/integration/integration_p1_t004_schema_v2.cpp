@@ -2,12 +2,18 @@
 // durable-validation proof (Architecture Gate BIM-AG-P1-T004 sections 3-8 and
 // 14; Implementation Brief BIM-IB-P1-T004 sections 7-9 and 12).
 //
+// P1-VS2-T004 reconciliation: the public document store now speaks schema v3, so
+// this file no longer drives the store. It proves the FROZEN schema-v2 behavior
+// directly through the private v2 surface (OpenOrCreateSchemaV2,
+// ValidateSchemaV2, CreateSchemaV2BimTables) and builds every v2 database with
+// that surface plus fixed SQL, independently of the v3 store. The store-level
+// save / load validation proofs that used to live here moved, extended to Doors
+// and Windows, to integration_p1_vs2_t004_schema_v3.cpp.
+//
 // Reaches the private bim::persistence::detail surfaces (schema v1 / v2,
 // journal store, SqliteStatement) through file-relative quoted includes into
 // src/persistence/src/detail/, exactly as the P0-T004 schema-v1 and journal
-// tests do: no public persistence header exposes any of that. The public
-// document-store API (bim/persistence/document_store.hpp) is used for the
-// load-side validation proofs.
+// tests do: no public persistence header exposes any of that.
 #include "../../src/persistence/src/detail/journal_store.hpp"
 #include "../../src/persistence/src/detail/schema_v1.hpp"
 #include "../../src/persistence/src/detail/schema_v2.hpp"
@@ -16,7 +22,6 @@
 
 #include "bim/foundation/status.hpp"
 #include "bim/model/element_id.hpp"
-#include "bim/persistence/document_store.hpp"
 #include "bim/transactions/journal.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -28,7 +33,6 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <sstream>
@@ -41,10 +45,6 @@
 namespace {
 
 using bim::model::ElementId;
-using bim::model::Level;
-using bim::model::Point2D;
-using bim::model::StraightWall;
-using bim::persistence::DocumentSnapshot;
 using bim::persistence::detail::SqliteConnection;
 using bim::persistence::detail::SqliteStatement;
 using bim::transactions::JournalRecord;
@@ -181,20 +181,6 @@ std::string IdText(const ElementId& id) {
     return bim::model::ToString(id);
 }
 
-Level MakeLevel(const ElementId& id, double elevation) {
-    return Level{.id = id, .elevation = elevation};
-}
-
-StraightWall MakeWall(const ElementId& id, const ElementId& level_id) {
-    return StraightWall{.id = id,
-                        .level_id = level_id,
-                        .start = Point2D{1.0, 2.0},
-                        .end = Point2D{7.5, -3.25},
-                        .thickness = 0.25,
-                        .height = 3.0,
-                        .base_offset = -0.125};
-}
-
 JournalTransaction MakeTransaction(std::string id, std::string kind,
                                    std::vector<std::byte> payload) {
     JournalTransaction transaction;
@@ -252,34 +238,41 @@ std::vector<JournalTransaction> SampleJournal() {
     return journal;
 }
 
-DocumentSnapshot SampleSnapshot() {
-    DocumentSnapshot snapshot;
-    snapshot.levels = {MakeLevel(Id(0x20), 0.0), MakeLevel(Id(0x10), 3.5)};
-    snapshot.straight_walls = {MakeWall(Id(0x40), Id(0x10)), MakeWall(Id(0x30), Id(0x20))};
-    return snapshot;
+// Writes the sample BIM content (two Levels, two walls) with fixed SQL, so the
+// frozen v2 validator and the v2 constraint set are exercised on a populated
+// database without any dependency on the v3 document store. Wall 0x40 is hosted by
+// Level 0x10 and wall 0x30 by Level 0x20.
+void InsertV2Sample(sqlite3* db) {
+    const std::string level_a = "'" + IdText(Id(0x10)) + "'";
+    const std::string level_b = "'" + IdText(Id(0x20)) + "'";
+    const std::string wall_a = "'" + IdText(Id(0x40)) + "'";
+    const std::string wall_b = "'" + IdText(Id(0x30)) + "'";
+    const std::vector<std::string> statements = {
+        "INSERT INTO elements (element_id, element_type) VALUES (" + level_a + ", 1);",
+        "INSERT INTO elements (element_id, element_type) VALUES (" + level_b + ", 1);",
+        "INSERT INTO elements (element_id, element_type) VALUES (" + wall_a + ", 2);",
+        "INSERT INTO elements (element_id, element_type) VALUES (" + wall_b + ", 2);",
+        "INSERT INTO levels (element_id, elevation) VALUES (" + level_a + ", 3.5);",
+        "INSERT INTO levels (element_id, elevation) VALUES (" + level_b + ", 0.0);",
+        "INSERT INTO straight_walls (element_id, level_id, start_x, start_y, end_x, end_y, "
+        "thickness, base_offset, height) VALUES (" +
+            wall_a + ", " + level_a + ", 1.0, 2.0, 7.5, -3.25, 0.25, -0.125, 3.0);",
+        "INSERT INTO straight_walls (element_id, level_id, start_x, start_y, end_x, end_y, "
+        "thickness, base_offset, height) VALUES (" +
+            wall_b + ", " + level_b + ", 1.0, 2.0, 7.5, -3.25, 0.25, -0.125, 3.0);",
+    };
+    for (const std::string& sql : statements) {
+        INFO(sql);
+        REQUIRE(Exec(db, sql).ok());
+    }
 }
 
-// Saves SampleSnapshot() (no pending journal) to a fresh v2 database.
-void MakeSampleDatabase(const std::filesystem::path& path) {
-    REQUIRE(bim::persistence::SaveDocument(path, SampleSnapshot(), {}).ok());
-}
-
-// A snapshot value no valid load can produce, used to prove an output argument is
-// left unchanged by a rejected load.
-DocumentSnapshot Sentinel() {
-    DocumentSnapshot snapshot;
-    snapshot.levels = {MakeLevel(Id(0x99), 42.0)};
-    return snapshot;
-}
-
-void RequireLoadRejected(const std::filesystem::path& path) {
-    DocumentSnapshot out = Sentinel();
-    const bim::foundation::Status status = bim::persistence::LoadDocument(path, out);
-    INFO(status.message());
-    REQUIRE_FALSE(status.ok());
-    REQUIRE(out.levels.size() == 1);
-    REQUIRE(out.levels[0] == MakeLevel(Id(0x99), 42.0));
-    REQUIRE(out.straight_walls.empty());
+// Builds a populated schema-v2 database through the v2 surface only.
+void MakeSampleV2Database(const std::filesystem::path& path) {
+    SqliteConnection connection;
+    REQUIRE(bim::persistence::detail::OpenOrCreateSchemaV2(path, connection).ok());
+    InsertV2Sample(connection.handle());
+    REQUIRE(bim::persistence::detail::ValidateSchemaV2(connection.handle()).ok());
 }
 
 } // namespace
@@ -320,11 +313,46 @@ TEST_CASE("an empty database bootstraps directly and atomically to complete sche
         REQUIRE(bim::persistence::detail::OpenOrCreateSchemaV2(db_path.path(), reopened).ok());
         REQUIRE(ScalarInt64(reopened.handle(), "PRAGMA user_version;") == 2);
         REQUIRE(UserTables(reopened.handle()) == kV2Tables);
+        REQUIRE(bim::persistence::detail::ValidateSchemaV2(reopened.handle()).ok());
     }
-    DocumentSnapshot loaded = Sentinel();
-    REQUIRE(bim::persistence::LoadDocument(db_path.path(), loaded).ok());
-    REQUIRE(loaded.levels.empty());
-    REQUIRE(loaded.straight_walls.empty());
+}
+
+TEST_CASE("the transaction-neutral v2 BIM helper builds v2 only inside the caller's transaction",
+          "[p1_t004][schema_v2]") {
+    const TempDatabasePath db_path;
+
+    // Rolled back by the caller: the helper never committed anything itself.
+    {
+        SqliteConnection connection = OpenRaw(db_path.path());
+        sqlite3* db = connection.handle();
+        REQUIRE(Exec(db, "BEGIN IMMEDIATE;").ok());
+        REQUIRE(bim::persistence::detail::CreateSchemaV1Tables(db).ok());
+        REQUIRE(bim::persistence::detail::CreateSchemaV2BimTables(db).ok());
+        REQUIRE(UserTables(db) == kV2Tables);
+        REQUIRE(ScalarInt64(db, "SELECT count(*) FROM document_metadata;") == 1);
+        REQUIRE(Exec(db, "ROLLBACK;").ok());
+        REQUIRE(UserTables(db).empty());
+        REQUIRE(ScalarInt64(db, "PRAGMA user_version;") == 0);
+    }
+
+    // Committed by the caller with the version bump: a complete, valid v2 file.
+    {
+        SqliteConnection connection = OpenRaw(db_path.path());
+        sqlite3* db = connection.handle();
+        REQUIRE(Exec(db, "BEGIN IMMEDIATE;").ok());
+        REQUIRE(bim::persistence::detail::CreateSchemaV1Tables(db).ok());
+        REQUIRE(bim::persistence::detail::CreateSchemaV2BimTables(db).ok());
+        // The helper sets no version of its own.
+        REQUIRE(ScalarInt64(db, "PRAGMA user_version;") == 0);
+        REQUIRE(Exec(db, "PRAGMA user_version = 2;").ok());
+        REQUIRE(Exec(db, "COMMIT;").ok());
+    }
+    {
+        SqliteConnection reopened;
+        REQUIRE(bim::persistence::detail::OpenOrCreateSchemaV2(db_path.path(), reopened).ok());
+        REQUIRE(bim::persistence::detail::ValidateSchemaV2(reopened.handle()).ok());
+        REQUIRE(UserTables(reopened.handle()) == kV2Tables);
+    }
 }
 
 TEST_CASE("version 0 with any pre-existing user table is rejected with zero mutation",
@@ -348,16 +376,19 @@ TEST_CASE("version 0 with any pre-existing user table is rejected with zero muta
         SqliteConnection raw = OpenRaw(db_path.path());
         REQUIRE(ScalarInt64(raw.handle(), "SELECT x FROM stray;") == 7);
     }
-    // The public store refuses it the same way, for load and for save.
-    RequireLoadRejected(db_path.path());
-    REQUIRE_FALSE(bim::persistence::SaveDocument(db_path.path(), SampleSnapshot(), {}).ok());
+    // The refusal is repeatable: a second attempt mutates nothing either.
+    {
+        SqliteConnection rejected;
+        REQUIRE_FALSE(
+            bim::persistence::detail::OpenOrCreateSchemaV2(db_path.path(), rejected).ok());
+    }
     REQUIRE(ReadUserVersionRaw(db_path.path()) == 0);
     REQUIRE(UserTablesRaw(db_path.path()) == std::vector<std::string>{"stray"});
 }
 
 TEST_CASE("newer and invalid versions are rejected fail-closed", "[p1_t004][schema_v2]") {
     const TempDatabasePath db_path;
-    MakeSampleDatabase(db_path.path());
+    MakeSampleV2Database(db_path.path());
 
     for (const std::string_view set_version : {std::string_view("PRAGMA user_version = 3;"),
                                                std::string_view("PRAGMA user_version = 99;"),
@@ -370,8 +401,6 @@ TEST_CASE("newer and invalid versions are rejected fail-closed", "[p1_t004][sche
                 bim::persistence::detail::OpenOrCreateSchemaV2(db_path.path(), rejected).ok());
             REQUIRE_FALSE(rejected.is_open());
         }
-        RequireLoadRejected(db_path.path());
-        REQUIRE_FALSE(bim::persistence::SaveDocument(db_path.path(), SampleSnapshot(), {}).ok());
         // Rejection mutated nothing: same version, same tables.
         REQUIRE(ReadUserVersionRaw(db_path.path()) == before);
         REQUIRE(UserTablesRaw(db_path.path()) == kV2Tables);
@@ -407,11 +436,6 @@ TEST_CASE("a valid schema v1 database migrates atomically to v2 and keeps every 
 
     // Every committed journal row survived, in the same order and bytes.
     REQUIRE(SameJournal(ReadJournalRaw(db_path.path()), legacy));
-
-    DocumentSnapshot loaded = Sentinel();
-    REQUIRE(bim::persistence::LoadDocument(db_path.path(), loaded).ok());
-    REQUIRE(loaded.levels.empty());
-    REQUIRE(loaded.straight_walls.empty());
 
     // A second open is a plain v2 open (no second migration).
     {
@@ -513,14 +537,12 @@ TEST_CASE("schema v2 validation rejects an altered, extended or incomplete schem
     for (const Tamperer& tamperer : cases) {
         DYNAMIC_SECTION(tamperer.name) {
             const TempDatabasePath db_path;
-            MakeSampleDatabase(db_path.path());
+            MakeSampleV2Database(db_path.path());
             Tamper(db_path.path(), tamperer.statements);
             SqliteConnection rejected;
             REQUIRE_FALSE(
                 bim::persistence::detail::OpenOrCreateSchemaV2(db_path.path(), rejected).ok());
-            RequireLoadRejected(db_path.path());
-            REQUIRE_FALSE(
-                bim::persistence::SaveDocument(db_path.path(), SampleSnapshot(), {}).ok());
+            REQUIRE_FALSE(rejected.is_open());
         }
     }
 }
@@ -699,173 +721,5 @@ TEST_CASE("BindDouble and ColumnDouble round-trip IEEE doubles and keep NaN out"
         REQUIRE(statement.ColumnText(0) == "text value");
         REQUIRE(statement.ColumnBlob(1) == Bytes({0x00, 0xFF, 0x10}));
         REQUIRE(statement.ColumnInt64(2) == -1234567890123LL);
-    }
-}
-
-// ----------------------------------------------------------------------------
-// durable-content validation on load
-// ----------------------------------------------------------------------------
-
-TEST_CASE("a saved snapshot loads back exactly, in ElementId order, with canonical lowercase ids",
-          "[p1_t004][schema_v2]") {
-    const TempDatabasePath db_path;
-    MakeSampleDatabase(db_path.path());
-
-    // The durable ids are the 36-character canonical lowercase text.
-    {
-        SqliteConnection raw = OpenRaw(db_path.path());
-        REQUIRE(ScalarInt64(raw.handle(), "SELECT count(*) FROM elements;") == 4);
-        REQUIRE(ScalarInt64(raw.handle(),
-                            "SELECT count(*) FROM elements WHERE length(element_id) = 36 AND "
-                            "element_id = lower(element_id);") == 4);
-    }
-
-    DocumentSnapshot loaded;
-    REQUIRE(bim::persistence::LoadDocument(db_path.path(), loaded).ok());
-    REQUIRE(loaded.levels.size() == 2);
-    REQUIRE(loaded.levels[0] == MakeLevel(Id(0x10), 3.5));
-    REQUIRE(loaded.levels[1] == MakeLevel(Id(0x20), 0.0));
-    REQUIRE(loaded.straight_walls.size() == 2);
-    REQUIRE(loaded.straight_walls[0] == MakeWall(Id(0x30), Id(0x20)));
-    REQUIRE(loaded.straight_walls[1] == MakeWall(Id(0x40), Id(0x10)));
-}
-
-TEST_CASE("load rejects non-canonical, malformed and all-zero persisted ElementIds",
-          "[p1_t004][schema_v2][validation]") {
-    const std::string level = IdText(Id(0x10));
-    // Upper-case hex digits: a valid id that would re-serialize to different
-    // (lower-case) text, so it is non-canonical and must be rejected, not normalized.
-    const std::string upper = "AB000010-0000-0000-0000-0000000000CD";
-    REQUIRE(upper != level);
-
-    struct Case {
-        const char* name;
-        std::string replacement;
-    };
-    const std::vector<Case> cases = {
-        {"upper-case hex digits", upper},
-        {"all-zero identity", "00000000-0000-0000-0000-000000000000"},
-        {"too short", "00000010-0000-0000-0000-00000000001"},
-        {"missing hyphens", "00000010000000000000000000000001"},
-        {"non-hex character", "0000001g-0000-0000-0000-000000000001"},
-        {"surrounding whitespace", " " + level},
-        {"empty text", ""},
-    };
-    for (const Case& test_case : cases) {
-        DYNAMIC_SECTION(test_case.name) {
-            const TempDatabasePath db_path;
-            MakeSampleDatabase(db_path.path());
-            // Rewrite the same id consistently in every table that holds it, so the
-            // ONLY defect is the id text itself.
-            const std::string quoted = "'" + test_case.replacement + "'";
-            const std::string old_id = "'" + level + "'";
-            const std::string s1 = "UPDATE elements SET element_id = " + quoted +
-                                   " WHERE element_id = " + old_id + ";";
-            const std::string s2 =
-                "UPDATE levels SET element_id = " + quoted + " WHERE element_id = " + old_id + ";";
-            const std::string s3 = "UPDATE straight_walls SET level_id = " + quoted +
-                                   " WHERE level_id = " + old_id + ";";
-            Tamper(db_path.path(), {s1, s2, s3});
-            RequireLoadRejected(db_path.path());
-        }
-    }
-}
-
-TEST_CASE("load rejects inconsistent kind records, orphans, missing hosts and invalid values",
-          "[p1_t004][schema_v2][validation]") {
-    const std::string level_a = "'" + IdText(Id(0x10)) + "'"; // hosts wall 0x40
-    const std::string level_b = "'" + IdText(Id(0x20)) + "'"; // hosts wall 0x30
-    const std::string wall_a = "'" + IdText(Id(0x40)) + "'";
-    const std::string new_id = "'" + IdText(Id(0x55)) + "'";
-
-    struct Case {
-        const char* name;
-        std::vector<std::string> statements;
-    };
-    const std::vector<Case> cases = {
-        {"element type disagrees with the kind table (Level stored as wall)",
-         {"UPDATE elements SET element_type = 2 WHERE element_id = " + level_a + ";"}},
-        {"element type disagrees with the kind table (wall stored as Level)",
-         {"UPDATE elements SET element_type = 1 WHERE element_id = " + wall_a + ";"}},
-        {"orphan element record",
-         {"INSERT INTO elements (element_id, element_type) VALUES (" + new_id + ", 1);"}},
-        {"kind row without an element record",
-         {"DELETE FROM elements WHERE element_id = " + wall_a + ";"}},
-        {"wall whose hosting Level is gone",
-         {"DELETE FROM straight_walls WHERE element_id = " + wall_a + ";",
-          "INSERT INTO elements (element_id, element_type) VALUES (" + new_id + ", 2);",
-          "INSERT INTO straight_walls (element_id, level_id, start_x, start_y, end_x, end_y, "
-          "thickness, base_offset, height) VALUES (" +
-              new_id + ", '" + IdText(Id(0x77)) + "', 0, 0, 1, 0, 0.2, 0, 3);"}},
-        {"Level that is also a wall id (cross-kind duplicate)",
-         {"INSERT INTO straight_walls (element_id, level_id, start_x, start_y, end_x, end_y, "
-          "thickness, base_offset, height) VALUES (" +
-          level_a + ", " + level_b + ", 0, 0, 1, 0, 0.2, 0, 3);"}},
-        {"non-positive thickness",
-         {"UPDATE straight_walls SET thickness = 0.0 WHERE element_id = " + wall_a + ";"}},
-        {"coincident endpoints",
-         {"UPDATE straight_walls SET end_x = start_x, end_y = start_y WHERE element_id = " +
-          wall_a + ";"}},
-        {"non-finite coordinate (infinity)",
-         {"UPDATE straight_walls SET start_x = 9e999 WHERE element_id = " + wall_a + ";"}},
-        {"non-finite Level elevation (infinity)",
-         {"UPDATE levels SET elevation = 9e999 WHERE element_id = " + level_a + ";"}},
-        {"wall that names itself as its host",
-         {"UPDATE straight_walls SET level_id = element_id WHERE element_id = " + wall_a + ";"}},
-        {"text stored where a REAL is expected (Level)",
-         {"UPDATE levels SET elevation = 'not a number' WHERE element_id = " + level_a + ";"}},
-        {"text stored where a REAL is expected (wall)",
-         {"UPDATE straight_walls SET height = 'tall' WHERE element_id = " + wall_a + ";"}},
-        {"integer stored where text is expected",
-         {"UPDATE straight_walls SET level_id = 5 WHERE element_id = " + wall_a + ";"}},
-        {"journal transaction without any entry (malformed journal state)",
-         {"INSERT INTO journal_transactions (transaction_id) VALUES ('entryless');"}},
-    };
-    for (const Case& test_case : cases) {
-        DYNAMIC_SECTION(test_case.name) {
-            const TempDatabasePath db_path;
-            MakeSampleDatabase(db_path.path());
-            {
-                SqliteConnection connection = OpenRaw(db_path.path());
-                REQUIRE(Exec(connection.handle(), "PRAGMA foreign_keys = OFF;").ok());
-                for (const std::string& sql : test_case.statements) {
-                    INFO(sql);
-                    REQUIRE(Exec(connection.handle(), sql).ok());
-                }
-            }
-            RequireLoadRejected(db_path.path());
-        }
-    }
-}
-
-TEST_CASE("load reports a missing or non-database file without creating or altering anything",
-          "[p1_t004][schema_v2][validation]") {
-    const TempDatabasePath db_path;
-    {
-        DocumentSnapshot out = Sentinel();
-        REQUIRE_FALSE(bim::persistence::LoadDocument(db_path.path(), out).ok());
-        REQUIRE(out.levels.size() == 1);
-        // A load never creates the file.
-        REQUIRE_FALSE(std::filesystem::exists(db_path.path()));
-    }
-    {
-        // A directory is not a database either.
-        DocumentSnapshot out = Sentinel();
-        REQUIRE_FALSE(
-            bim::persistence::LoadDocument(std::filesystem::temp_directory_path(), out).ok());
-        REQUIRE(out.levels.size() == 1);
-    }
-    {
-        // Arbitrary bytes are not a database; the file is left byte-identical.
-        const std::string garbage = "this is definitely not an SQLite database file\n";
-        {
-            std::ofstream file(db_path.path(), std::ios::binary);
-            file << garbage;
-        }
-        RequireLoadRejected(db_path.path());
-        std::ifstream reread(db_path.path(), std::ios::binary);
-        std::ostringstream content;
-        content << reread.rdbuf();
-        REQUIRE(content.str() == garbage);
     }
 }

@@ -2,6 +2,7 @@
 
 #include "detail/journal_store.hpp"
 #include "detail/schema_v2.hpp"
+#include "detail/schema_v3.hpp"
 #include "detail/sqlite_connection.hpp"
 #include "detail/sqlite_statement.hpp"
 
@@ -22,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-// P1-T004 document store (Architecture Gate BIM-AG-P1-T004 sections 5-7, 9 and
+// P1-T004 / P1-VS2-T004 document store (Architecture Gate BIM-AG-P1-T004 sections 5-7, 9 and
 // 13; Implementation Brief BIM-IB-P1-T004 sections 10-12). All SQLite work lives
 // in this file and in src/persistence/src/detail/**; the public header
 // document_store.hpp carries only project-owned values.
@@ -32,9 +33,11 @@ namespace bim::persistence {
 namespace {
 
 using bim::foundation::Status;
+using bim::model::Door;
 using bim::model::ElementId;
 using bim::model::Level;
 using bim::model::StraightWall;
+using bim::model::Window;
 using detail::SqliteConnection;
 using detail::SqliteStatement;
 
@@ -101,6 +104,8 @@ using detail::SqliteStatement;
 struct ValidatedSave {
     std::vector<const Level*> levels;       // ElementId ascending
     std::vector<const StraightWall*> walls; // ElementId ascending
+    std::vector<const Door*> doors;         // ElementId ascending
+    std::vector<const Window*> windows;     // ElementId ascending
 };
 
 [[nodiscard]] Status
@@ -108,6 +113,7 @@ ValidateForSave(const DocumentSnapshot& snapshot,
                 const std::vector<bim::transactions::JournalTransaction>& pending_journal,
                 ValidatedSave& out) {
     std::set<ElementId> level_ids;
+    std::set<ElementId> wall_ids;
     std::set<ElementId> all_ids;
 
     for (const Level& level : snapshot.levels) {
@@ -137,6 +143,37 @@ ValidateForSave(const DocumentSnapshot& snapshot,
                                  bim::model::ToString(wall.id) +
                                  " references a Level that is not in the snapshot");
         }
+        wall_ids.insert(wall.id);
+    }
+    for (const Door& door : snapshot.doors) {
+        const bim::model::ValidationResult validation = bim::model::ValidateDoor(door);
+        if (!validation.ok()) {
+            return Status::Error(std::string("document store save: invalid Door (") +
+                                 bim::model::ToString(validation.code) + ")");
+        }
+        if (!all_ids.insert(door.id).second) {
+            return Status::Error("document store save: duplicate ElementId " +
+                                 bim::model::ToString(door.id));
+        }
+        if (!wall_ids.contains(door.host_wall_id)) {
+            return Status::Error("document store save: Door " + bim::model::ToString(door.id) +
+                                 " references a host StraightWall that is not in the snapshot");
+        }
+    }
+    for (const Window& window : snapshot.windows) {
+        const bim::model::ValidationResult validation = bim::model::ValidateWindow(window);
+        if (!validation.ok()) {
+            return Status::Error(std::string("document store save: invalid Window (") +
+                                 bim::model::ToString(validation.code) + ")");
+        }
+        if (!all_ids.insert(window.id).second) {
+            return Status::Error("document store save: duplicate ElementId " +
+                                 bim::model::ToString(window.id));
+        }
+        if (!wall_ids.contains(window.host_wall_id)) {
+            return Status::Error("document store save: Window " + bim::model::ToString(window.id) +
+                                 " references a host StraightWall that is not in the snapshot");
+        }
     }
 
     std::set<std::string> journal_ids;
@@ -162,10 +199,22 @@ ValidateForSave(const DocumentSnapshot& snapshot,
     for (const StraightWall& wall : snapshot.straight_walls) {
         validated.walls.push_back(&wall);
     }
+    validated.doors.reserve(snapshot.doors.size());
+    for (const Door& door : snapshot.doors) {
+        validated.doors.push_back(&door);
+    }
+    validated.windows.reserve(snapshot.windows.size());
+    for (const Window& window : snapshot.windows) {
+        validated.windows.push_back(&window);
+    }
     std::sort(validated.levels.begin(), validated.levels.end(),
               [](const Level* a, const Level* b) { return a->id < b->id; });
     std::sort(validated.walls.begin(), validated.walls.end(),
               [](const StraightWall* a, const StraightWall* b) { return a->id < b->id; });
+    std::sort(validated.doors.begin(), validated.doors.end(),
+              [](const Door* a, const Door* b) { return a->id < b->id; });
+    std::sort(validated.windows.begin(), validated.windows.end(),
+              [](const Window* a, const Window* b) { return a->id < b->id; });
     out = std::move(validated);
     return Status::Ok();
 }
@@ -225,6 +274,49 @@ ValidateForSave(const DocumentSnapshot& snapshot,
     return StepAndReset(statement);
 }
 
+[[nodiscard]] Status InsertDoorRow(SqliteStatement& statement, const Door& door) {
+    Status status = statement.BindText(1, bim::model::ToString(door.id));
+    if (status.ok()) {
+        status = statement.BindText(2, bim::model::ToString(door.host_wall_id));
+    }
+    if (status.ok()) {
+        status = statement.BindDouble(3, door.center_u);
+    }
+    if (status.ok()) {
+        status = statement.BindDouble(4, door.width);
+    }
+    if (status.ok()) {
+        status = statement.BindDouble(5, door.height);
+    }
+    if (!status.ok()) {
+        return status;
+    }
+    return StepAndReset(statement);
+}
+
+[[nodiscard]] Status InsertWindowRow(SqliteStatement& statement, const Window& window) {
+    Status status = statement.BindText(1, bim::model::ToString(window.id));
+    if (status.ok()) {
+        status = statement.BindText(2, bim::model::ToString(window.host_wall_id));
+    }
+    if (status.ok()) {
+        status = statement.BindDouble(3, window.center_u);
+    }
+    if (status.ok()) {
+        status = statement.BindDouble(4, window.width);
+    }
+    if (status.ok()) {
+        status = statement.BindDouble(5, window.height);
+    }
+    if (status.ok()) {
+        status = statement.BindDouble(6, window.sill_height);
+    }
+    if (!status.ok()) {
+        return status;
+    }
+    return StepAndReset(statement);
+}
+
 // The body of the single save transaction. The caller owns BEGIN IMMEDIATE and
 // COMMIT/ROLLBACK; nothing here issues transaction control, and nothing here
 // touches the journal tables except the append of the pending transactions, so
@@ -232,10 +324,17 @@ ValidateForSave(const DocumentSnapshot& snapshot,
 [[nodiscard]] Status
 WriteSnapshotAndJournal(sqlite3* db, const ValidatedSave& validated,
                         const std::vector<bim::transactions::JournalTransaction>& pending_journal) {
-    // Children before parents: walls reference levels (RESTRICT) and both
-    // reference elements, so the old snapshot is removed walls -> levels ->
+    // Children before parents: doors and windows reference walls (RESTRICT),
+    // walls reference levels (RESTRICT) and all of them reference elements, so
+    // the old snapshot is removed doors -> windows -> walls -> levels ->
     // elements.
-    Status status = ExecuteFixedStatement(db, "DELETE FROM straight_walls;");
+    Status status = ExecuteFixedStatement(db, "DELETE FROM doors;");
+    if (status.ok()) {
+        status = ExecuteFixedStatement(db, "DELETE FROM windows;");
+    }
+    if (status.ok()) {
+        status = ExecuteFixedStatement(db, "DELETE FROM straight_walls;");
+    }
     if (status.ok()) {
         status = ExecuteFixedStatement(db, "DELETE FROM levels;");
     }
@@ -249,6 +348,8 @@ WriteSnapshotAndJournal(sqlite3* db, const ValidatedSave& validated,
     SqliteStatement insert_element;
     SqliteStatement insert_level;
     SqliteStatement insert_wall;
+    SqliteStatement insert_door;
+    SqliteStatement insert_window;
     status = SqliteStatement::Prepare(
         db, "INSERT INTO elements (element_id, element_type) VALUES (?1, ?2);", insert_element);
     if (status.ok()) {
@@ -262,12 +363,27 @@ WriteSnapshotAndJournal(sqlite3* db, const ValidatedSave& validated,
             "thickness, base_offset, height) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
             insert_wall);
     }
+    if (status.ok()) {
+        status = SqliteStatement::Prepare(
+            db,
+            "INSERT INTO doors (element_id, host_wall_id, center_u, width, height) "
+            "VALUES (?1, ?2, ?3, ?4, ?5);",
+            insert_door);
+    }
+    if (status.ok()) {
+        status = SqliteStatement::Prepare(
+            db,
+            "INSERT INTO windows (element_id, host_wall_id, center_u, width, height, sill_height) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+            insert_window);
+    }
     if (!status.ok()) {
         return status;
     }
 
-    // elements first (the parent of both kind tables), then levels, then walls
-    // (a wall's hosting Level row must already exist).
+    // elements first (the parent of every kind table), then levels, then walls
+    // (a wall's hosting Level row must already exist), then doors and windows
+    // (a hosted row's host wall row must already exist).
     for (const Level* level : validated.levels) {
         status = InsertElementRow(insert_element, level->id, detail::kElementTypeLevel);
         if (!status.ok()) {
@@ -280,6 +396,18 @@ WriteSnapshotAndJournal(sqlite3* db, const ValidatedSave& validated,
             return status;
         }
     }
+    for (const Door* door : validated.doors) {
+        status = InsertElementRow(insert_element, door->id, detail::kElementTypeDoor);
+        if (!status.ok()) {
+            return status;
+        }
+    }
+    for (const Window* window : validated.windows) {
+        status = InsertElementRow(insert_element, window->id, detail::kElementTypeWindow);
+        if (!status.ok()) {
+            return status;
+        }
+    }
     for (const Level* level : validated.levels) {
         status = InsertLevelRow(insert_level, *level);
         if (!status.ok()) {
@@ -288,6 +416,18 @@ WriteSnapshotAndJournal(sqlite3* db, const ValidatedSave& validated,
     }
     for (const StraightWall* wall : validated.walls) {
         status = InsertWallRow(insert_wall, *wall);
+        if (!status.ok()) {
+            return status;
+        }
+    }
+    for (const Door* door : validated.doors) {
+        status = InsertDoorRow(insert_door, *door);
+        if (!status.ok()) {
+            return status;
+        }
+    }
+    for (const Window* window : validated.windows) {
+        status = InsertWindowRow(insert_window, *window);
         if (!status.ok()) {
             return status;
         }
@@ -345,7 +485,8 @@ WriteSnapshotAndJournal(sqlite3* db, const ValidatedSave& validated,
                 "document store load: elements holds a malformed or non-canonical ElementId");
         }
         const std::int64_t type = statement.ColumnInt64(1);
-        if (type != detail::kElementTypeLevel && type != detail::kElementTypeStraightWall) {
+        if (type != detail::kElementTypeLevel && type != detail::kElementTypeStraightWall &&
+            type != detail::kElementTypeDoor && type != detail::kElementTypeWindow) {
             return Status::Error("document store load: elements holds an unknown element_type");
         }
         if (!out.emplace(id, type).second) {
@@ -449,6 +590,104 @@ WriteSnapshotAndJournal(sqlite3* db, const ValidatedSave& validated,
     return Status::Ok();
 }
 
+[[nodiscard]] Status ReadDoors(sqlite3* db, const std::map<ElementId, std::int64_t>& elements,
+                               const std::set<ElementId>& wall_ids, std::vector<Door>& out) {
+    SqliteStatement statement;
+    Status status = SqliteStatement::Prepare(
+        db,
+        "SELECT element_id, host_wall_id, center_u, width, height FROM doors "
+        "ORDER BY element_id ASC;",
+        statement);
+    if (!status.ok()) {
+        return status;
+    }
+    for (;;) {
+        bool has_row = false;
+        status = statement.Step(has_row);
+        if (!status.ok()) {
+            return status;
+        }
+        if (!has_row) {
+            break;
+        }
+        Door door;
+        if (!ParseCanonicalElementId(statement.ColumnText(0), door.id) ||
+            !ParseCanonicalElementId(statement.ColumnText(1), door.host_wall_id)) {
+            return Status::Error(
+                "document store load: doors holds a malformed or non-canonical ElementId");
+        }
+        const auto element = elements.find(door.id);
+        if (element == elements.end() || element->second != detail::kElementTypeDoor) {
+            return Status::Error("document store load: a doors row has no matching Door element "
+                                 "record");
+        }
+        door.center_u = statement.ColumnDouble(2);
+        door.width = statement.ColumnDouble(3);
+        door.height = statement.ColumnDouble(4);
+        const bim::model::ValidationResult validation = bim::model::ValidateDoor(door);
+        if (!validation.ok()) {
+            return Status::Error(std::string("document store load: invalid persisted Door (") +
+                                 bim::model::ToString(validation.code) + ")");
+        }
+        if (!wall_ids.contains(door.host_wall_id)) {
+            return Status::Error(
+                "document store load: a Door references a host StraightWall that does not exist");
+        }
+        out.push_back(door);
+    }
+    return Status::Ok();
+}
+
+[[nodiscard]] Status ReadWindows(sqlite3* db, const std::map<ElementId, std::int64_t>& elements,
+                                 const std::set<ElementId>& wall_ids, std::vector<Window>& out) {
+    SqliteStatement statement;
+    Status status = SqliteStatement::Prepare(
+        db,
+        "SELECT element_id, host_wall_id, center_u, width, height, sill_height FROM windows "
+        "ORDER BY element_id ASC;",
+        statement);
+    if (!status.ok()) {
+        return status;
+    }
+    for (;;) {
+        bool has_row = false;
+        status = statement.Step(has_row);
+        if (!status.ok()) {
+            return status;
+        }
+        if (!has_row) {
+            break;
+        }
+        Window window;
+        if (!ParseCanonicalElementId(statement.ColumnText(0), window.id) ||
+            !ParseCanonicalElementId(statement.ColumnText(1), window.host_wall_id)) {
+            return Status::Error(
+                "document store load: windows holds a malformed or non-canonical ElementId");
+        }
+        const auto element = elements.find(window.id);
+        if (element == elements.end() || element->second != detail::kElementTypeWindow) {
+            return Status::Error(
+                "document store load: a windows row has no matching Window element record");
+        }
+        window.center_u = statement.ColumnDouble(2);
+        window.width = statement.ColumnDouble(3);
+        window.height = statement.ColumnDouble(4);
+        window.sill_height = statement.ColumnDouble(5);
+        const bim::model::ValidationResult validation = bim::model::ValidateWindow(window);
+        if (!validation.ok()) {
+            return Status::Error(std::string("document store load: invalid persisted Window (") +
+                                 bim::model::ToString(validation.code) + ")");
+        }
+        if (!wall_ids.contains(window.host_wall_id)) {
+            return Status::Error(
+                "document store load: a Window references a host StraightWall that does not "
+                "exist");
+        }
+        out.push_back(window);
+    }
+    return Status::Ok();
+}
+
 // Reads and validates the whole durable snapshot inside the caller's open read
 // transaction. Assigns `out` only after every check passed.
 [[nodiscard]] Status ReadSnapshot(sqlite3* db, DocumentSnapshot& out) {
@@ -474,6 +713,23 @@ WriteSnapshotAndJournal(sqlite3* db, const ValidatedSave& validated,
             "typeof(height) <> 'real';",
             "straight_walls");
     }
+    if (status.ok()) {
+        status = RequireNoMistypedRows(
+            db,
+            "SELECT count(*) FROM doors WHERE typeof(element_id) <> 'text' OR "
+            "typeof(host_wall_id) <> 'text' OR typeof(center_u) <> 'real' OR "
+            "typeof(width) <> 'real' OR typeof(height) <> 'real';",
+            "doors");
+    }
+    if (status.ok()) {
+        status = RequireNoMistypedRows(
+            db,
+            "SELECT count(*) FROM windows WHERE typeof(element_id) <> 'text' OR "
+            "typeof(host_wall_id) <> 'text' OR typeof(center_u) <> 'real' OR "
+            "typeof(width) <> 'real' OR typeof(height) <> 'real' OR "
+            "typeof(sill_height) <> 'real';",
+            "windows");
+    }
     if (!status.ok()) {
         return status;
     }
@@ -497,13 +753,28 @@ WriteSnapshotAndJournal(sqlite3* db, const ValidatedSave& validated,
     if (!status.ok()) {
         return status;
     }
+    std::set<ElementId> wall_ids;
+    for (const StraightWall& wall : loaded.straight_walls) {
+        wall_ids.insert(wall.id);
+    }
+    status = ReadDoors(db, elements, wall_ids, loaded.doors);
+    if (!status.ok()) {
+        return status;
+    }
+    status = ReadWindows(db, elements, wall_ids, loaded.windows);
+    if (!status.ok()) {
+        return status;
+    }
 
     // Every element record must be backed by exactly one kind row of its type:
     // each kind row was matched to a distinct, correctly typed element above, so
     // equal totals prove there is no orphan element record.
-    if (loaded.levels.size() + loaded.straight_walls.size() != elements.size()) {
+    if (loaded.levels.size() + loaded.straight_walls.size() + loaded.doors.size() +
+            loaded.windows.size() !=
+        elements.size()) {
         return Status::Error(
-            "document store load: an element record has no matching Level or StraightWall row");
+            "document store load: an element record has no matching Level, StraightWall, Door or "
+            "Window row");
     }
 
     // The durable journal must be well-formed; its content is audit data and is
@@ -518,6 +789,10 @@ WriteSnapshotAndJournal(sqlite3* db, const ValidatedSave& validated,
               [](const Level& a, const Level& b) { return a.id < b.id; });
     std::sort(loaded.straight_walls.begin(), loaded.straight_walls.end(),
               [](const StraightWall& a, const StraightWall& b) { return a.id < b.id; });
+    std::sort(loaded.doors.begin(), loaded.doors.end(),
+              [](const Door& a, const Door& b) { return a.id < b.id; });
+    std::sort(loaded.windows.begin(), loaded.windows.end(),
+              [](const Window& a, const Window& b) { return a.id < b.id; });
     out = std::move(loaded);
     return Status::Ok();
 }
@@ -537,7 +812,7 @@ Status SaveDocument(const std::filesystem::path& path, const DocumentSnapshot& s
         }
 
         SqliteConnection connection;
-        status = detail::OpenOrCreateSchemaV2(path, connection);
+        status = detail::OpenOrCreateSchemaV3(path, connection);
         if (!status.ok()) {
             return status;
         }
@@ -579,7 +854,7 @@ Status LoadDocument(const std::filesystem::path& path, DocumentSnapshot& out_sna
         }
 
         SqliteConnection connection;
-        Status status = detail::OpenOrCreateSchemaV2(path, connection);
+        Status status = detail::OpenOrCreateSchemaV3(path, connection);
         if (!status.ok()) {
             return status;
         }
