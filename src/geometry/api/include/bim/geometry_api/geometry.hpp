@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace bim::geometry_api {
 
@@ -92,6 +94,19 @@ struct LinearExtrusionSpec {
     double distance = 0.0;
 };
 
+// --- P1-VS2-T005 neutral hosted-wall specification ---------------------------
+// The complete, project-neutral description of one wall together with the
+// rectangular opening cutters of the Doors and Windows it hosts. It is a plain
+// value: `wall` is the base wall extrusion, and `opening_cutters` holds exactly
+// one rectangular LinearExtrusionSpec per hosted opening, in the order the
+// caller must subtract them (the producer orders them by the hosted element's
+// durable identity, ascending). Every cutter spans the complete wall thickness.
+// No BIM identity, kernel type or derived solid is carried here.
+struct HostedWallGeometrySpec {
+    LinearExtrusionSpec wall;
+    std::vector<LinearExtrusionSpec> opening_cutters;
+};
+
 // --- 6.7 Opaque solid ownership -----------------------------------------------
 // `Solid` is deliberately incomplete in every public geometry_api header.
 // Its complete definition exists only in the adapter-private
@@ -134,6 +149,26 @@ struct MetricsResult {
     [[nodiscard]] bool ok() const noexcept { return error.ok(); }
 };
 
+// --- P1-VS2-T005 neutral tessellation ---------------------------------------
+// A triangle-list mesh made of plain project values. `positions` and `normals`
+// have the same length; every three consecutive `indices` form one triangle
+// that winds counter-clockwise seen from outside, and every index is a valid
+// position index. It carries no kernel object, no face / edge / node identity,
+// no GPU handle and no BIM identity.
+struct TessellationMesh {
+    std::vector<Point3> positions;
+    std::vector<Vector3> normals;
+    std::vector<std::uint32_t> indices;
+};
+
+// On failure `mesh` is empty: a partially built mesh is never reported.
+struct TessellationResult {
+    TessellationMesh mesh;
+    GeometryError error;
+
+    [[nodiscard]] bool ok() const noexcept { return error.ok() && !mesh.indices.empty(); }
+};
+
 // --- 6.10 Required public operations ---------------------------------------------
 // Implemented exclusively in bim_geometry_occt
 // (src/geometry/occt/src/geometry_occt_adapter.cpp). No third-party
@@ -155,6 +190,16 @@ struct MetricsResult {
 // common volume (that would incorrectly reject face-contact case J04).
 [[nodiscard]] SolidResult Fuse(const SolidHandle& a, const SolidHandle& b,
                                const GeometryTolerance& tolerance);
+
+// Tessellate(solid, tolerance): deterministic triangle-list tessellation of a
+// solid into project-neutral values (P1-VS2-T005). The same solid and the same
+// tolerance always give the same mesh. Positions and normals are finite, the
+// indices are valid, and no kernel object or topology identity is exposed. The
+// operation never mutates the solid. Fails with InvalidInput (null solid or
+// unusable tolerance), KernelOperationFailed (a contained kernel failure) or
+// InvalidResult (no usable triangulation).
+[[nodiscard]] TessellationResult Tessellate(const SolidHandle& solid,
+                                            const GeometryTolerance& tolerance) noexcept;
 
 // Inspect(solid): neutral geometry metrics without exposing any OCCT object
 // (Brief section 7.4).

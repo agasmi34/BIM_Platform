@@ -4,6 +4,7 @@
 #include "bim/persistence/document_store.hpp"
 #include "bim/transactions/journal.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1147,6 +1148,110 @@ Document::FindWallGeometry(const ElementId& wall_id) const noexcept {
         return std::nullopt;
     }
     return found->second;
+}
+
+namespace {
+
+// The rectangular cutter of one hosted opening (P1-VS2-T005), derived from the
+// committed base wall extrusion `wall` by exact arithmetic only.
+//
+// The wall frame is the one DeriveWallGeometry published: U = wall.profile.u_axis,
+// V = wall.profile.v_axis, W = wall.direction, with the profile origin on the
+// -V face at the wall base and size_v = thickness. The cutter starts on the +V
+// face and runs back along -V = U x W for exactly the wall thickness, so it
+// crosses the whole wall and no more:
+//
+//   origin    = wall.origin + V * thickness + U * (center_u - width / 2)
+//                           + W * vertical_start
+//   u_axis    = U, size_u = width
+//   v_axis    = W, size_v = height
+//   direction = -V, distance = thickness
+//
+// Returns an empty optional when any derived value is not finite; a hosted
+// opening that strictly fits its wall can never produce that, so this is a
+// contained internal guard and never a corrected value.
+[[nodiscard]] std::optional<LinearExtrusionSpec>
+DeriveOpeningCutter(const LinearExtrusionSpec& wall, double center_u, double width,
+                    double vertical_start, double height) noexcept {
+    const Vector3& u = wall.profile.u_axis;
+    const Vector3& v = wall.profile.v_axis;
+    const Vector3& w = wall.direction;
+    const double thickness = wall.profile.size_v;
+    const double u0 = center_u - width / 2.0;
+
+    const Point3 origin{
+        wall.profile.origin.x + v.x * thickness + u.x * u0 + w.x * vertical_start,
+        wall.profile.origin.y + v.y * thickness + u.y * u0 + w.y * vertical_start,
+        wall.profile.origin.z + v.z * thickness + u.z * u0 + w.z * vertical_start,
+    };
+    const LinearExtrusionSpec cutter{
+        .profile =
+            RectangleProfile3{
+                .origin = origin, .u_axis = u, .v_axis = w, .size_u = width, .size_v = height},
+        .direction = Vector3{0.0 - v.x, 0.0 - v.y, 0.0 - v.z},
+        .distance = thickness,
+    };
+    if (!IsFiniteSpec(cutter)) {
+        return std::nullopt;
+    }
+    return cutter;
+}
+
+} // namespace
+
+std::optional<bim::geometry_api::HostedWallGeometrySpec>
+Document::FindHostedWallGeometry(const ElementId& wall_id) const noexcept {
+    if (!state_) {
+        return std::nullopt;
+    }
+    const auto found = state_->wall_geometry.find(wall_id);
+    if (found == state_->wall_geometry.end()) {
+        return std::nullopt;
+    }
+    try {
+        const LinearExtrusionSpec& wall = found->second;
+
+        // Collect every hosted opening of this wall with its own ElementId, then
+        // order by that id. The two kind maps are each ElementId ordered, but the
+        // merged order across kinds comes from the explicit sort below, never from
+        // container order or from the order the openings were authored.
+        std::vector<std::pair<ElementId, LinearExtrusionSpec>> hosted;
+        for (const auto& [id, door] : state_->doors) {
+            if (!(door.host_wall_id == wall_id)) {
+                continue;
+            }
+            const auto cutter =
+                DeriveOpeningCutter(wall, door.center_u, door.width, 0.0, door.height);
+            if (!cutter) {
+                return std::nullopt;
+            }
+            hosted.emplace_back(id, *cutter);
+        }
+        for (const auto& [id, window] : state_->windows) {
+            if (!(window.host_wall_id == wall_id)) {
+                continue;
+            }
+            const auto cutter = DeriveOpeningCutter(wall, window.center_u, window.width,
+                                                    window.sill_height, window.height);
+            if (!cutter) {
+                return std::nullopt;
+            }
+            hosted.emplace_back(id, *cutter);
+        }
+        std::sort(hosted.begin(), hosted.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        bim::geometry_api::HostedWallGeometrySpec spec;
+        spec.wall = wall;
+        spec.opening_cutters.reserve(hosted.size());
+        for (const auto& entry : hosted) {
+            spec.opening_cutters.push_back(entry.second);
+        }
+        return spec;
+    } catch (...) {
+        // An allocation failure: the read is noexcept and reports "no value".
+        return std::nullopt;
+    }
 }
 
 std::vector<Level> Document::ListLevels() const {

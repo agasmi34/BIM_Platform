@@ -808,3 +808,34 @@ target_link_libraries(integration_p1_vs2_t002_hosted_recompute
 target_compile_features(integration_p1_vs2_t002_hosted_recompute PRIVATE cxx_std_20)
 bim_apply_warnings(integration_p1_vs2_t002_hosted_recompute)
 add_test(NAME integration_p1_vs2_t002_hosted_recompute COMMAND integration_p1_vs2_t002_hosted_recompute)
+
+# --- P1-VS2-T005 Hosted Opening Geometry & Viewport Bridge (Architecture Gate
+# BIM-AG-P1-VS2-T005; Implementation Brief BIM-IB-P1-VS2-T005). The hosted
+# production flow through real boundaries: the committed Document hosted-wall
+# specification (Document::FindHostedWallGeometry) -> the public geometry
+# operations MakeLinearExtrusion / Cut / Tessellate of the real OCCT-backed
+# bim::geometry_api -> bim::presentation::BuildHostedWallMesh ->
+# bim::viewport::ValidateMesh -> the headless bim::viewport_bgfx::Renderer, plus
+# the Save / Open reconstruction of the same geometry from durable BIM state.
+# All of this is TEST COMPOSITION ONLY: it does not widen any production
+# dependency (bim::document and bim::presentation still never link the kernel).
+# bim::presentation is listed before bim::geometry_occt so a single-pass linker
+# sees the references of the former before the definitions of the latter.
+# Exactly one new CTest registration.
+add_executable(integration_p1_vs2_t005_hosted_geometry_viewport
+    integration_p1_vs2_t005_hosted_geometry_viewport.cpp
+)
+target_link_libraries(integration_p1_vs2_t005_hosted_geometry_viewport
+    PRIVATE
+        bim::document
+        bim::presentation
+        bim::geometry_api
+        bim::geometry_occt
+        bim::model
+        bim::viewport
+        bim::viewport_bgfx
+        Catch2::Catch2WithMain
+)
+target_compile_features(integration_p1_vs2_t005_hosted_geometry_viewport PRIVATE cxx_std_20)
+bim_apply_warnings(integration_p1_vs2_t005_hosted_geometry_viewport)
+add_test(NAME integration_p1_vs2_t005_hosted_geometry_viewport COMMAND integration_p1_vs2_t005_hosted_geometry_viewport)

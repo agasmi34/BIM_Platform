@@ -4,6 +4,13 @@
 # deterministic, renderer-neutral RenderMeshData by analytic rectangular-prism
 # tessellation. No geometry kernel is involved in the rendering path.
 #
+# P1-VS2-T005 adds the hosted-wall path (src/hosted_wall_mesh.cpp): the neutral
+# hosted-wall specification is built, cut and tessellated through the PUBLIC
+# bim::geometry_api operations only and converted to the same RenderMeshData. The
+# implementation of those operations is supplied by the executable that composes
+# this library with the geometry adapter; this target still links nothing but
+# bim::geometry_api and bim::viewport.
+#
 # Dependency surface (frozen by the Architecture Gate):
 #   PUBLIC bim::geometry_api - the neutral LinearExtrusionSpec / GeometryTolerance
 #                              input values (public header)
@@ -16,6 +23,7 @@
 
 add_library(bim_presentation STATIC
     src/wall_mesh.cpp
+    src/hosted_wall_mesh.cpp
 )
 add_library(bim::presentation ALIAS bim_presentation)
 

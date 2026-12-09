@@ -6,26 +6,41 @@
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_Copy.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepGProp.hxx>
+#include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
+#include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
 #include <GProp_GProps.hxx>
+#include <Poly_Triangle.hxx>
+#include <Poly_Triangulation.hxx>
 #include <Standard_Failure.hxx>
+#include <TopAbs_Orientation.hxx>
 #include <TopAbs_ShapeEnum.hxx>
 #include <TopExp_Explorer.hxx>
+#include <TopLoc_Location.hxx>
+#include <TopoDS.hxx>
+#include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Trsf.hxx>
 #include <gp_Vec.hxx>
 
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 // P0-T002 OCCT adapter (Implementation Brief BIM-TASK-P0-T002-CLAUDE v1.0
 // Phase D/E; Amendment 01 AA-C02/AA-C03/AA-C04). This translation unit is
@@ -369,6 +384,213 @@ SolidResult Fuse(const SolidHandle& a, const SolidHandle& b, const GeometryToler
         // (Amendment 01 AA-C04 point 4); more than one -> InvalidResult.
         return ValidateAndWrapSolid(fuse_algo.Shape(), "Fuse", /*require_single_solid=*/true);
     });
+}
+
+// ============================================================================
+// Tessellate (P1-VS2-T005; Architecture Gate section 8)
+// ============================================================================
+//
+// Converts a solid into project-neutral triangle-list values. All OCCT meshing
+// objects (the working copy of the shape, the incremental mesher, the per-face
+// Poly_Triangulation) are private to this function and are gone when it returns;
+// nothing but plain Point3 / Vector3 / index values leaves it.
+//
+// Determinism: the mesher runs single-threaded on a private deep copy of the
+// shape (so a triangulation cached on the caller's solid by an earlier call can
+// never influence the result, and the caller's solid is never mutated), faces
+// are visited in the shape's own traversal order, and every triangle is emitted
+// with three vertices of its own and its flat geometric normal. No face / edge /
+// node index is exposed.
+//
+// Orientation: a face whose orientation is REVERSED stores its triangles for the
+// opposite side, so the second and third node of every such triangle are swapped.
+// The finished mesh must then enclose a positive signed volume; a mesh that does
+// not (inside-out or degenerate) is refused rather than published.
+namespace {
+
+[[nodiscard]] TessellationResult TessellationFailure(GeometryErrorCode code,
+                                                     const char* message) noexcept {
+    TessellationResult result;
+    result.error.code = code;
+    try {
+        result.error.message = message;
+    } catch (...) {
+        // The diagnostic text is optional; the code alone classifies the failure.
+        result.error.message.clear();
+    }
+    return result;
+}
+
+} // namespace
+
+TessellationResult Tessellate(const SolidHandle& solid,
+                              const GeometryTolerance& tolerance) noexcept {
+    if (solid == nullptr) {
+        return TessellationFailure(GeometryErrorCode::InvalidInput,
+                                   "Tessellate: null solid handle");
+    }
+    if (!ToleranceIsUsable(tolerance)) {
+        return TessellationFailure(
+            GeometryErrorCode::InvalidInput,
+            "Tessellate: tolerance.linear/angular_radians must be finite and positive");
+    }
+
+    try {
+        if (solid->shape.IsNull()) {
+            return TessellationFailure(GeometryErrorCode::InvalidInput,
+                                       "Tessellate: solid holds a null shape");
+        }
+
+        BRepBuilderAPI_Copy copier(solid->shape, /*copyGeom=*/true, /*copyMesh=*/false);
+        const TopoDS_Shape shape = copier.Shape();
+        if (shape.IsNull()) {
+            return TessellationFailure(GeometryErrorCode::KernelOperationFailed,
+                                       "Tessellate: working copy of the shape is null");
+        }
+
+        BRepMesh_IncrementalMesh mesher(shape, tolerance.linear, /*isRelative=*/false,
+                                        tolerance.angular_radians, /*isInParallel=*/false);
+        (void)mesher; // the constructor performs the meshing
+
+        constexpr std::size_t kMaxVertices =
+            static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max());
+        const double degenerate_cross = tolerance.linear * tolerance.linear;
+
+        TessellationMesh mesh;
+        for (TopExp_Explorer explorer(shape, TopAbs_FACE); explorer.More(); explorer.Next()) {
+            const TopoDS_Face face = TopoDS::Face(explorer.Current());
+
+            TopLoc_Location location;
+            const opencascade::handle<Poly_Triangulation>& triangulation =
+                BRep_Tool::Triangulation(face, location);
+            if (triangulation.IsNull()) {
+                return TessellationFailure(GeometryErrorCode::InvalidResult,
+                                           "Tessellate: a face has no triangulation");
+            }
+
+            const gp_Trsf transform = location.Transformation();
+            const bool reversed = face.Orientation() == TopAbs_REVERSED;
+
+            const int node_count = triangulation->NbNodes();
+            std::vector<Point3> nodes;
+            nodes.reserve(static_cast<std::size_t>(node_count > 0 ? node_count : 0));
+            for (int i = 1; i <= node_count; ++i) {
+                const gp_Pnt node = triangulation->Node(i).Transformed(transform);
+                const Point3 point{node.X(), node.Y(), node.Z()};
+                if (!IsFinite(point)) {
+                    return TessellationFailure(GeometryErrorCode::InvalidResult,
+                                               "Tessellate: a triangulation node is not finite");
+                }
+                nodes.push_back(point);
+            }
+
+            const int triangle_count = triangulation->NbTriangles();
+            for (int t = 1; t <= triangle_count; ++t) {
+                int n1 = 0;
+                int n2 = 0;
+                int n3 = 0;
+                triangulation->Triangle(t).Get(n1, n2, n3);
+                if (n1 < 1 || n1 > node_count || n2 < 1 || n2 > node_count || n3 < 1 ||
+                    n3 > node_count) {
+                    return TessellationFailure(GeometryErrorCode::InvalidResult,
+                                               "Tessellate: a triangle names an invalid node");
+                }
+                if (reversed) {
+                    std::swap(n2, n3);
+                }
+
+                const Point3& a = nodes[static_cast<std::size_t>(n1 - 1)];
+                const Point3& b = nodes[static_cast<std::size_t>(n2 - 1)];
+                const Point3& c = nodes[static_cast<std::size_t>(n3 - 1)];
+
+                const Vector3 ab{b.x - a.x, b.y - a.y, b.z - a.z};
+                const Vector3 ac{c.x - a.x, c.y - a.y, c.z - a.z};
+                const Vector3 cross{ab.y * ac.z - ab.z * ac.y, ab.z * ac.x - ab.x * ac.z,
+                                    ab.x * ac.y - ab.y * ac.x};
+                const double length = Magnitude(cross);
+                if (!IsFinite(length)) {
+                    return TessellationFailure(GeometryErrorCode::InvalidResult,
+                                               "Tessellate: a triangle normal is not finite");
+                }
+                if (length <= degenerate_cross) {
+                    continue; // zero-area sliver: carries no surface and no usable normal
+                }
+                const Vector3 normal{cross.x / length, cross.y / length, cross.z / length};
+
+                if (mesh.positions.size() + 3 > kMaxVertices) {
+                    return TessellationFailure(GeometryErrorCode::InvalidResult,
+                                               "Tessellate: vertex count exceeds the index range");
+                }
+                const auto base = static_cast<std::uint32_t>(mesh.positions.size());
+                mesh.positions.push_back(a);
+                mesh.positions.push_back(b);
+                mesh.positions.push_back(c);
+                mesh.normals.push_back(normal);
+                mesh.normals.push_back(normal);
+                mesh.normals.push_back(normal);
+                mesh.indices.push_back(base);
+                mesh.indices.push_back(base + 1U);
+                mesh.indices.push_back(base + 2U);
+            }
+        }
+
+        if (mesh.indices.empty()) {
+            return TessellationFailure(GeometryErrorCode::InvalidResult,
+                                       "Tessellate: the solid produced no triangles");
+        }
+
+        // Signed volume of the triangle soup about its first vertex. A closed,
+        // outward-wound mesh encloses a positive volume.
+        const Point3 reference = mesh.positions.front();
+        double signed_volume = 0.0;
+        for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+            const Point3& a = mesh.positions[mesh.indices[i]];
+            const Point3& b = mesh.positions[mesh.indices[i + 1]];
+            const Point3& c = mesh.positions[mesh.indices[i + 2]];
+            const double ax = a.x - reference.x;
+            const double ay = a.y - reference.y;
+            const double az = a.z - reference.z;
+            const double bx = b.x - reference.x;
+            const double by = b.y - reference.y;
+            const double bz = b.z - reference.z;
+            const double cx = c.x - reference.x;
+            const double cy = c.y - reference.y;
+            const double cz = c.z - reference.z;
+            signed_volume +=
+                ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+        }
+        if (!IsFinite(signed_volume) || !(signed_volume > 0.0)) {
+            return TessellationFailure(GeometryErrorCode::InvalidResult,
+                                       "Tessellate: the mesh does not enclose a positive volume");
+        }
+
+        TessellationResult result;
+        result.mesh = std::move(mesh);
+        return result;
+    } catch (const Standard_Failure& failure) {
+        const char* what = failure.what();
+        TessellationResult result;
+        result.error.code = GeometryErrorCode::KernelOperationFailed;
+        try {
+            result.error.message = std::string("Tessellate: OCCT Standard_Failure: ") +
+                                   (what != nullptr ? what : "<no message>");
+        } catch (...) {
+            result.error.message.clear();
+        }
+        return result;
+    } catch (const std::exception& ex) {
+        TessellationResult result;
+        result.error.code = GeometryErrorCode::KernelOperationFailed;
+        try {
+            result.error.message = std::string("Tessellate: std::exception: ") + ex.what();
+        } catch (...) {
+            result.error.message.clear();
+        }
+        return result;
+    } catch (...) {
+        return TessellationFailure(GeometryErrorCode::KernelOperationFailed,
+                                   "Tessellate: unknown exception");
+    }
 }
 
 // ============================================================================

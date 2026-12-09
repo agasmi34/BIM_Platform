@@ -78,6 +78,15 @@
 // live mutations. Every successful Door or Window mutation now prepares exactly
 // one pending journal transaction, like the five frozen P1-T004 mutations. No
 // public signature changed.
+//
+// P1-VS2-T005 (Hosted Opening Geometry & Viewport Bridge) adds exactly one read,
+// FindHostedWallGeometry. It derives, from committed state only, the neutral
+// bim::geometry_api::HostedWallGeometrySpec of a wall: the existing base wall
+// extrusion plus one rectangular cutter per hosted Door / Window, ordered by the
+// hosted element's ElementId ascending (never by authoring order, container
+// order or runtime identity). FindWallGeometry keeps its VS1 meaning, and Doors
+// and Windows still own no geometry cache of their own. Document builds no solid
+// and links no geometry kernel: the specification is plain values.
 
 namespace bim::document {
 
@@ -246,6 +255,23 @@ public:
     // The committed derived neutral extrusion specification of a wall.
     [[nodiscard]] std::optional<bim::geometry_api::LinearExtrusionSpec>
     FindWallGeometry(const bim::model::ElementId& wall_id) const noexcept;
+
+    // The committed hosted-wall specification of a wall (P1-VS2-T005): the base
+    // extrusion of FindWallGeometry plus one rectangular opening cutter per
+    // hosted Door / Window, in hosted ElementId ascending order. A wall that
+    // hosts nothing yields no cutters. Empty when the id names no wall.
+    //
+    // In the wall frame (U = axis direction, W = +Z, V = W x U, `center_u` the
+    // distance from the wall start along U) a Door spans
+    // [center_u - width / 2, center_u + width / 2] in U and [0, height] above the
+    // wall base, and a Window the same U interval and [sill_height, sill_height +
+    // height]. Every cutter crosses the complete wall thickness, from one wall
+    // face to the other, exactly: there is no clipping, shifting, resizing,
+    // merging or tolerance. Each cutter is a right-handed rectangular extrusion
+    // (u_axis = U, v_axis = W, direction = -V = U x W, size_u = width, size_v =
+    // height, distance = wall thickness).
+    [[nodiscard]] std::optional<bim::geometry_api::HostedWallGeometrySpec>
+    FindHostedWallGeometry(const bim::model::ElementId& wall_id) const noexcept;
 
     // Committed value copies of every Level / StraightWall, in ElementId
     // ascending order (the canonical byte order of ElementId). The order is a
