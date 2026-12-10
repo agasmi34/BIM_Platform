@@ -67,6 +67,7 @@ add_executable(bim_desktop_spike
     src/viewport_bridge.cpp
     src/spike_scene.cpp
     src/evidence_mode.cpp
+    src/vs2_acceptance_mode.cpp
 )
 
 set_target_properties(bim_desktop_spike PROPERTIES
@@ -75,11 +76,24 @@ set_target_properties(bim_desktop_spike PROPERTIES
 
 # P1-T006: the executable keeps its name and its P0-T003 evidence modes, and
 # additionally links the Qt-free VS1 workflow for the normal interactive mode.
+#
+# P1-VS2-T006: the final executable is the composition boundary that supplies the
+# real geometry kernel. bim::presentation (BuildHostedWallMesh) only DECLARES the
+# public geometry operations MakeLinearExtrusion / Cut / Tessellate, and the
+# workflow target above links no kernel; bim::geometry_occt is therefore linked
+# here, PRIVATE to this executable only, so the hosted-aware render path and the
+# --vs2-acceptance mode run against the real OpenCASCADE-backed implementation.
+# bim::presentation is also named here, ahead of bim::geometry_occt, so that a
+# single-pass linker sees the references of the former before the definitions of
+# the latter (the same ordering the P1-VS2-T005 integration target uses); it adds
+# no new dependency, bim::desktop_vs1_workflow already exposes it.
 target_link_libraries(bim_desktop_spike
     PRIVATE
         bim::desktop_vs1_workflow
         bim::viewport
         bim::viewport_bgfx
+        bim::presentation
+        bim::geometry_occt
         Qt6::Widgets
 )
 

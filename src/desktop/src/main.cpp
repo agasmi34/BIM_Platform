@@ -24,11 +24,12 @@
 // ViewportWindow* (obtained via MainWindow::EvidenceViewportWindow()) and
 // calls its Evidence* accessors, which requires the complete type.
 #include "viewport_window.hpp"
+#include "vs2_acceptance_mode.hpp"
 
 // src/desktop/src/main.cpp - entry point for bim_desktop_spike
 // (Implementation Brief BIM-TASK-P0-T003-CLAUDE v1.0, section 11).
 //
-// Three modes:
+// Four modes:
 //   (no arguments)                        - shows MainWindow, runs the
 //                                            normal Qt event loop
 //                                            (interactive spike).
@@ -57,6 +58,17 @@
 //                                            downgrading to headless (AA
 //                                            Source Review Round 1 finding
 //                                            M05).
+//   --vs2-acceptance <json-path>         - P1-VS2-T006 production acceptance
+//                                            mode (see vs2_acceptance_mode.hpp):
+//                                            drives the real VS2 workflow, the
+//                                            hosted-aware render path and the
+//                                            headless renderer through cases
+//                                            A-N, writes machine-readable
+//                                            JSON to the exact given path and
+//                                            exits 0 only if every case
+//                                            passed. Needs no Qt object and no
+//                                            display; a missing <json-path> is
+//                                            a non-zero exit.
 // Used by scripts/ci/viewport-spike.ps1.
 
 namespace {
@@ -109,6 +121,17 @@ static int RunDesktopMain(int argc, char** argv) {
     std::string_view json_path;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
+        if (arg == "--vs2-acceptance") {
+            if (i + 1 >= argc) {
+                return 2; // missing required <json-path> argument
+            }
+            // P1-VS2-T006: the production acceptance mode. It is a pure
+            // workflow / geometry / headless-renderer run, so no QApplication
+            // is constructed; this branch only dispatches.
+            bim::desktop::Vs2AcceptanceOptions vs2_options;
+            vs2_options.jsonOutputPath = std::string(argv[i + 1]);
+            return bim::desktop::RunVs2AcceptanceMode(vs2_options);
+        }
         if (arg == "--evidence-mode" || arg == "--evidence-mode-live") {
             if (i + 1 >= argc) {
                 return 2; // missing required <json-path> argument

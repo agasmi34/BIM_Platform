@@ -839,3 +839,18 @@ target_link_libraries(integration_p1_vs2_t005_hosted_geometry_viewport
 target_compile_features(integration_p1_vs2_t005_hosted_geometry_viewport PRIVATE cxx_std_20)
 bim_apply_warnings(integration_p1_vs2_t005_hosted_geometry_viewport)
 add_test(NAME integration_p1_vs2_t005_hosted_geometry_viewport COMMAND integration_p1_vs2_t005_hosted_geometry_viewport)
+
+# --- P1-VS2-T006 Desktop VS2 End-to-End Acceptance (Architecture Gate
+# BIM-AG-P1-VS2-T006; Implementation Brief BIM-IB-P1-VS2-T006). Exactly one new
+# CTest registration. It is NOT a Catch2 executable and there is no second desktop
+# binary: it runs the production executable bim_desktop_spike in its
+# --vs2-acceptance mode, which drives the real Vs1Workflow (hosted Door / Window
+# commands), the hosted-aware render path, the real OCCT-backed geometry
+# operations, Document Save / Open and the headless bim::viewport_bgfx::Renderer
+# through acceptance cases A-N, and writes its JSON evidence to the explicit path
+# below in the build tree (never the source tree). The mode constructs no Qt
+# object, so no Qt platform environment is needed.
+add_test(
+    NAME integration_p1_vs2_t006_desktop_e2e
+    COMMAND bim_desktop_spike --vs2-acceptance ${CMAKE_BINARY_DIR}/evidence/P1-VS2-T006/p1_vs2_t006_desktop_e2e.ctest.json
+)

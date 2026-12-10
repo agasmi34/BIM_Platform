@@ -7,8 +7,8 @@
 
 // P1-T006 desktop VS1 workflow (see vs1_workflow.hpp for the boundary rules).
 // Mutations are bim::commands calls only; reads are bim::query calls; the one
-// Document read that is not a query is FindWallGeometry, used to fetch the
-// committed derived geometry for the presentation bridge.
+// Document read that is not a query is FindHostedWallGeometry, used to fetch the
+// committed derived hosted-wall specification for the presentation bridge.
 
 namespace bim::desktop {
 
@@ -85,6 +85,60 @@ CreatedElement Vs1Workflow::CreateStraightWall(const bim::model::ElementId& leve
     return created;
 }
 
+CreatedElement Vs1Workflow::CreateDoor(const bim::model::ElementId& host_wall_id, double center_u,
+                                       double width, double height) noexcept {
+    CreatedElement created;
+    const std::optional<bim::model::ElementId> id = generator_();
+    if (!id.has_value() || !bim::model::IsValid(*id)) {
+        created.result = Failure(WorkflowCode::IdentityGenerationFailed);
+        return created;
+    }
+    bim::model::Door door;
+    door.id = *id;
+    door.host_wall_id = host_wall_id;
+    door.center_u = center_u;
+    door.width = width;
+    door.height = height;
+    created.result = FromCommand(bim::commands::CreateDoor(document_, door));
+    if (created.result.ok()) {
+        created.id = *id;
+    }
+    return created;
+}
+
+WorkflowResult Vs1Workflow::ChangeDoor(const bim::model::ElementId& door_id, double center_u,
+                                       double width, double height) noexcept {
+    return FromCommand(bim::commands::ChangeDoor(document_, door_id, center_u, width, height));
+}
+
+CreatedElement Vs1Workflow::CreateWindow(const bim::model::ElementId& host_wall_id, double center_u,
+                                         double width, double height, double sill_height) noexcept {
+    CreatedElement created;
+    const std::optional<bim::model::ElementId> id = generator_();
+    if (!id.has_value() || !bim::model::IsValid(*id)) {
+        created.result = Failure(WorkflowCode::IdentityGenerationFailed);
+        return created;
+    }
+    bim::model::Window window;
+    window.id = *id;
+    window.host_wall_id = host_wall_id;
+    window.center_u = center_u;
+    window.width = width;
+    window.height = height;
+    window.sill_height = sill_height;
+    created.result = FromCommand(bim::commands::CreateWindow(document_, window));
+    if (created.result.ok()) {
+        created.id = *id;
+    }
+    return created;
+}
+
+WorkflowResult Vs1Workflow::ChangeWindow(const bim::model::ElementId& window_id, double center_u,
+                                         double width, double height, double sill_height) noexcept {
+    return FromCommand(
+        bim::commands::ChangeWindow(document_, window_id, center_u, width, height, sill_height));
+}
+
 WorkflowResult Vs1Workflow::ChangeLevelElevation(const bim::model::ElementId& level_id,
                                                  double elevation) noexcept {
     return FromCommand(bim::commands::ChangeLevelElevation(document_, level_id, elevation));
@@ -148,6 +202,32 @@ std::vector<bim::model::StraightWall> Vs1Workflow::ListWalls() const noexcept {
     }
 }
 
+std::vector<bim::model::Door> Vs1Workflow::ListDoors() const noexcept {
+    try {
+        return bim::query::ListDoors(document_);
+    } catch (...) {
+        return {};
+    }
+}
+
+std::vector<bim::model::Window> Vs1Workflow::ListWindows() const noexcept {
+    try {
+        return bim::query::ListWindows(document_);
+    } catch (...) {
+        return {};
+    }
+}
+
+std::optional<bim::model::Door>
+Vs1Workflow::FindDoor(const bim::model::ElementId& id) const noexcept {
+    return bim::query::FindDoor(document_, id);
+}
+
+std::optional<bim::model::Window>
+Vs1Workflow::FindWindow(const bim::model::ElementId& id) const noexcept {
+    return bim::query::FindWindow(document_, id);
+}
+
 std::optional<bim::model::Level>
 Vs1Workflow::FindLevel(const bim::model::ElementId& id) const noexcept {
     return bim::query::FindLevel(document_, id);
@@ -166,13 +246,13 @@ SceneMeshes Vs1Workflow::RebuildWallMeshes() const noexcept {
         std::vector<bim::viewport::RenderMeshData> meshes;
         meshes.reserve(walls.size());
         for (const bim::model::StraightWall& wall : walls) {
-            const auto spec = document_.FindWallGeometry(wall.id);
+            const auto spec = document_.FindHostedWallGeometry(wall.id);
             if (!spec.has_value()) {
                 scene.result = Failure(WorkflowCode::RenderRebuildFailed);
                 return scene;
             }
             bim::presentation::WallMeshResult built =
-                bim::presentation::BuildWallMesh(*spec, kVs1GeometryTolerance);
+                bim::presentation::BuildHostedWallMesh(*spec, kVs1GeometryTolerance);
             if (!built.ok()) {
                 scene.result = Failure(WorkflowCode::RenderRebuildFailed);
                 return scene;

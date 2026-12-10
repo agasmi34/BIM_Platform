@@ -3,9 +3,11 @@
 #include "bim/commands/commands.hpp"
 #include "bim/document/document.hpp"
 #include "bim/geometry_api/geometry.hpp"
+#include "bim/model/door.hpp"
 #include "bim/model/element_id.hpp"
 #include "bim/model/level.hpp"
 #include "bim/model/straight_wall.hpp"
+#include "bim/model/window.hpp"
 #include "bim/viewport/mesh.hpp"
 
 #include <cstdint>
@@ -25,10 +27,13 @@
 //        -> RenderMeshData
 //
 // Every BIM mutation goes through bim::commands (CreateLevel, CreateStraightWall,
-// ChangeLevelElevation, ChangeStraightWallGeometry, DeleteElement); a Document
+// ChangeLevelElevation, ChangeStraightWallGeometry, CreateDoor, ChangeDoor,
+// CreateWindow, ChangeWindow, DeleteElement); a Document
 // mutation method is never called from here. Reads of committed model values
-// go through bim::query. Document::FindWallGeometry is used only to read the
-// committed derived geometry handed to the presentation bridge, and
+// go through bim::query. Document::FindHostedWallGeometry is used only to read
+// the committed derived hosted-wall specification handed to the presentation
+// bridge (P1-VS2-T006: the hosted Door / Window operations extend this same
+// workflow; there is no second workflow type and no second live Document), and
 // Document::Save / Document::Open are the lifecycle operations. Nothing here
 // tessellates, calls the CAD kernel, persists a render mesh or touches a
 // renderer, Qt or a GPU type; this target links only bim::commands, bim::query,
@@ -117,7 +122,29 @@ public:
                                                     double thickness, double base_offset,
                                                     double height) noexcept;
 
-    // Removes a StraightWall, or a Level that hosts no wall.
+    // --- hosted openings (P1-VS2-T006; each is one bim::commands call) ----------
+    // Creates a Door hosted by `host_wall_id`. The identity is generated before
+    // the command; a generation failure returns IdentityGenerationFailed with
+    // the document untouched.
+    [[nodiscard]] CreatedElement CreateDoor(const bim::model::ElementId& host_wall_id,
+                                            double center_u, double width, double height) noexcept;
+
+    // Replaces center_u, width and height of an existing Door; the Door keeps
+    // its id and its host wall.
+    [[nodiscard]] WorkflowResult ChangeDoor(const bim::model::ElementId& door_id, double center_u,
+                                            double width, double height) noexcept;
+
+    [[nodiscard]] CreatedElement CreateWindow(const bim::model::ElementId& host_wall_id,
+                                              double center_u, double width, double height,
+                                              double sill_height) noexcept;
+
+    // Replaces center_u, width, height and sill_height of an existing Window.
+    [[nodiscard]] WorkflowResult ChangeWindow(const bim::model::ElementId& window_id,
+                                              double center_u, double width, double height,
+                                              double sill_height) noexcept;
+
+    // Removes a StraightWall, a hosted Door or Window, or a Level that hosts no
+    // wall.
     [[nodiscard]] WorkflowResult RemoveElement(const bim::model::ElementId& id) noexcept;
 
     // --- document lifecycle ------------------------------------------------------
@@ -134,11 +161,22 @@ public:
     FindLevel(const bim::model::ElementId& id) const noexcept;
     [[nodiscard]] std::optional<bim::model::StraightWall>
     FindWall(const bim::model::ElementId& id) const noexcept;
+    [[nodiscard]] std::vector<bim::model::Door> ListDoors() const noexcept;
+    [[nodiscard]] std::vector<bim::model::Window> ListWindows() const noexcept;
+    [[nodiscard]] std::optional<bim::model::Door>
+    FindDoor(const bim::model::ElementId& id) const noexcept;
+    [[nodiscard]] std::optional<bim::model::Window>
+    FindWindow(const bim::model::ElementId& id) const noexcept;
 
     // --- render scene ---------------------------------------------------------------
-    // Rebuilds the complete wall mesh set from committed derived geometry:
-    // bim::query::ListStraightWalls -> Document::FindWallGeometry ->
-    // bim::presentation::BuildWallMesh, with kVs1GeometryTolerance.
+    // Rebuilds the complete wall mesh set from committed derived geometry, one
+    // pipeline for every wall (with or without hosted openings):
+    // bim::query::ListStraightWalls -> Document::FindHostedWallGeometry ->
+    // bim::presentation::BuildHostedWallMesh, with kVs1GeometryTolerance. A wall
+    // with no hosted element yields exactly the VS1 mesh. There is no manual
+    // fallback: if any wall fails, the whole scene fails (RenderRebuildFailed,
+    // empty `meshes`). The geometry operations the hosted bridge declares are
+    // defined by the final executable's composition, never by this target.
     [[nodiscard]] SceneMeshes RebuildWallMeshes() const noexcept;
 
 private:
